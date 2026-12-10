@@ -332,7 +332,6 @@ cases:
       echo "back in parent"
 
   - name: "subshell can set its own EXIT trap"
-    known_failure: true # TODO(traps): EXIT trap in subshell
     stdin: |
       trap 'echo "[parent exit]"' EXIT
       echo "parent"
@@ -356,7 +355,6 @@ cases:
       echo "$result"
 
   - name: "command substitution does not fire inherited signal trap"
-    known_failure: true # TODO(signals): signal handling in command substitution
     stdin: |
       trap 'echo "[int]" >&2' INT
       result=$(kill -INT $$; echo "after kill")
@@ -447,7 +445,6 @@ cases:
   # The job writes before it signals the shell: the trapped signal interrupts bash's `wait`,
   # so anything the job wrote after it would race the shell's own output.
   - name: "background job does not fire inherited signal trap"
-    known_failure: true # TODO(signals): background job signal handling
     stdin: |
       trap 'echo "[int]" >&2' INT
       { echo "before kill"; kill -INT $$; } &
@@ -599,7 +596,6 @@ cases:
   # Signal trap execution verification
   #
   - name: "trap SIGUSR1"
-    known_failure: true # TODO(signals): signal handling
     stdin: |
       trap 'echo "[usr1 received]"' USR1
       trap -p USR1
@@ -607,7 +603,6 @@ cases:
       echo "after signal"
 
   - name: "trap SIGUSR2"
-    known_failure: true # TODO(signals): signal handling
     stdin: |
       trap 'echo "[usr2 received]"' SIGUSR2
       trap -p USR2
@@ -615,7 +610,6 @@ cases:
       echo "after signal"
 
   - name: "trap multiple signals with same handler"
-    known_failure: true # TODO(signals): signal handling
     stdin: |
       trap 'echo "[signal received]"' USR1 USR2
       kill -USR1 $$
@@ -623,7 +617,6 @@ cases:
       echo "done"
 
   - name: "trap handler can inspect signal"
-    known_failure: true # TODO(signals): signal handling
     stdin: |
       handler() {
         echo "handler called"
@@ -643,7 +636,6 @@ cases:
       trap -p INT
 
   - name: "trap '' ignores signal"
-    known_failure: true # TODO(signals): signal handling
     stdin: |
       trap '' INT
       trap -p INT
@@ -950,7 +942,6 @@ cases:
       echo after
 
   - name: "EXIT trap - exit in the handler sets a subshell's status"
-    known_failure: true # TODO(trap): a subshell ignores its EXIT trap's exit status
     stdin: |
       (trap 'exit 5' EXIT; true)
       echo "rc=$?"

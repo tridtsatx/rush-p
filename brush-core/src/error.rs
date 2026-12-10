@@ -518,9 +518,11 @@ impl Error {
     }
 }
 
-/// Returns the message for an I/O error: the system's text (`No such file or
-/// directory`), without the `(os error N)` Rust adds; for the failures bash reports
-/// most (a missing file, a denied permission, ...), POSIX's text on every platform.
+/// Returns the message for an I/O error as bash prints it.
+///
+/// The system's text (`No such file or directory`), without the `(os error N)` Rust adds;
+/// for the failures bash reports most (a missing file, a denied permission, ...), POSIX's
+/// text on every platform.
 ///
 /// # Arguments
 ///

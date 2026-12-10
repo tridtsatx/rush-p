@@ -143,6 +143,7 @@ pub trait ProcessLauncher: Clone + Default + Send + Sync + 'static {
     /// [`Self::stop`] can end them together if a signal ends the job (e.g., `kill $!`).
     ///
     /// By default, this one.
+    #[must_use]
     fn for_background_job(&self) -> Self {
         self.clone()
     }

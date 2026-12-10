@@ -48,10 +48,8 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for PrintfCommand {
         uucore::error::set_exit_code(0);
 
         // Worded as bash words it: `bash: printf: x: invalid number`.
-        let message_prefix = match context.shell.current_shell_name() {
-            Some(shell_name) => std::format!("{shell_name}: {}", context.command_name),
-            None => context.command_name.clone(),
-        };
+        let message_prefix =
+            std::format!("{}{}", context.shell.error_prefix(), context.command_name);
 
         let all_numbers_valid;
         if let Some(variable_name) = self.output_variables.last() {

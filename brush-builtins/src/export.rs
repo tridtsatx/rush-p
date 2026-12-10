@@ -212,10 +212,8 @@ impl ExportCommand {
         // Bash names the builtin only when the `-a` conversion is what failed.
         if self.make_indexed_array {
             context.report_error(format_args!("{name}: {message}"))?;
-        } else if let Some(shell_name) = context.shell.current_shell_name() {
-            writeln!(context.stderr(), "{shell_name}: {name}: {message}")?;
         } else {
-            writeln!(context.stderr(), "{name}: {message}")?;
+            context.report_shell_error(format_args!("{name}: {message}"))?;
         }
         Ok(ExecutionResult::general_error())
     }

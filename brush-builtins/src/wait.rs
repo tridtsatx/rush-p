@@ -44,39 +44,25 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
         }
 
         // A trapped signal ends the wait, with status 128+n; its trap runs once `wait`
-        // returns. A signal that ends the shell ends it here too.
+        // returns. A signal that ends the shell ends it here too. Polled first: a signal
+        // that arrived as the job ended (the job sent it, then exited) still ends the wait.
         let signals = context.shell.signals().clone();
 
         // The jobs named, in order; operands that name none are reported.
         let mut result = ExecutionResult::success();
         let mut named = Vec::with_capacity(self.ids.len());
         for id in &self.ids {
-            match find_job(&mut context, id) {
-                Some(job) => named.push(job),
-                None => {
-                    if id.starts_with('%') {
-                        writeln!(
-                            context.stderr(),
-                            "{}: {id}: no such job",
-                            context.command_name
-                        )?;
-                    } else if id.parse::<i32>().is_ok() {
-                        writeln!(
-                            context.stderr(),
-                            "{}: pid {id} is not a child of this shell",
-                            context.command_name
-                        )?;
-                    } else {
-                        writeln!(
-                            context.stderr(),
-                            "{}: `{id}': not a pid or valid job spec",
-                            context.command_name
-                        )?;
-                        result = ExecutionExitCode::InvalidUsage.into();
-                        continue;
-                    }
-                    result = ExecutionResult::new(NOT_A_CHILD);
-                }
+            if let Some(job) = find_job(&mut context, id) {
+                named.push(job);
+            } else if id.starts_with('%') {
+                context.report_error(format_args!("{id}: no such job"))?;
+                result = ExecutionResult::new(NOT_A_CHILD);
+            } else if id.parse::<i32>().is_ok() {
+                context.report_error(format_args!("pid {id} is not a child of this shell"))?;
+                result = ExecutionResult::new(NOT_A_CHILD);
+            } else {
+                context.report_error(format_args!("`{id}': not a pid or valid job spec"))?;
+                result = ExecutionExitCode::InvalidUsage.into();
             }
         }
 
@@ -88,8 +74,8 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
             };
             let first = tokio::select! {
                 biased;
-                first = context.shell.jobs_mut().wait_any(&candidates) => first,
                 interruption = interrupted(&signals) => return Ok(interruption),
+                first = context.shell.jobs_mut().wait_any(&candidates) => first,
             };
             let Some((id, outcome)) = first else {
                 return Ok(ExecutionResult::new(NOT_A_CHILD));
@@ -106,8 +92,8 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
             for id in named {
                 let outcome = tokio::select! {
                     biased;
-                    outcome = wait_for(&mut context, id) => outcome,
                     interruption = interrupted(&signals) => return Ok(interruption),
+                    outcome = wait_for(&mut context, id) => outcome,
                 };
                 result = finish(
                     &mut context,
@@ -122,8 +108,8 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
         // Wait for all jobs.
         let jobs = tokio::select! {
             biased;
-            jobs = context.shell.jobs_mut().wait_all() => jobs?,
             interruption = interrupted(&signals) => return Ok(interruption),
+            jobs = context.shell.jobs_mut().wait_all() => jobs?,
         };
 
         if context.shell.options().enable_job_control {

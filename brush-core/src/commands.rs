@@ -98,20 +98,27 @@ impl<SE: ShellExtensions> ExecutionContext<'_, SE> {
     }
 
     /// Writes an error of the command to standard error as bash reports one: after the
-    /// shell's (or the running script's) name and the command's, `bash: cd: HOME not
-    /// set`.
+    /// shell's (or the running script's) name, the line a non-interactive shell is on, and
+    /// the command's name, `bash: line 3: cd: HOME not set`.
     ///
     /// # Arguments
     ///
     /// * `message` - What went wrong.
     pub fn report_error(&self, message: impl Display) -> std::io::Result<()> {
+        self.report_shell_error(format_args!("{}: {message}", self.command_name))
+    }
+
+    /// Writes an error to standard error as bash reports one of its own, without the
+    /// command's name: after the shell's (or the running script's) name and the line a
+    /// non-interactive shell is on, `bash: line 2: r: readonly variable`.
+    ///
+    /// # Arguments
+    ///
+    /// * `message` - What went wrong.
+    pub fn report_shell_error(&self, message: impl Display) -> std::io::Result<()> {
         use std::io::Write as _;
 
-        let mut stderr = self.stderr();
-        match self.shell.current_shell_name() {
-            Some(shell_name) => writeln!(stderr, "{shell_name}: {}: {message}", self.command_name),
-            None => writeln!(stderr, "{}: {message}", self.command_name),
-        }
+        writeln!(self.stderr(), "{}{message}", self.shell.error_prefix())
     }
 
     /// Returns the file descriptor with the given number. Returns `None`
@@ -820,8 +827,11 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
     context: ExecutionContext<'_, SE>,
     args: Vec<CommandArg>,
 ) -> Result<ExecutionResult, error::Error> {
-    // In POSIX mode, special builtins that return errors are to be treated as fatal.
-    let mark_errors_fatal = builtin.is_special() && context.shell.options().posix_mode;
+    // In POSIX mode, special builtins that return errors are to be treated as fatal. As in
+    // bash, a usage error isn't where its status is tested (an `if` condition, a `||`
+    // operand: where errexit is suppressed); a failed assignment or `.` still is.
+    let posix_special = builtin.is_special() && context.shell.options().posix_mode;
+    let status_tested = context.params.suppress_errexit;
 
     match builtin.execute(context, args).await {
         Ok(result) => Ok(result),
@@ -833,7 +843,12 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
                 }
             }
 
-            Err(if mark_errors_fatal { e.into_fatal() } else { e })
+            let excused = status_tested && matches!(e.kind(), ErrorKind::InvalidUsage(_));
+            Err(if posix_special && !excused {
+                e.into_fatal()
+            } else {
+                e
+            })
         }
     }
 }

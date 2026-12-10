@@ -362,6 +362,10 @@ async fn run_async(
         }
     };
 
+    // A signal that ended the shell ends the process too, as it ends bash: the parent sees
+    // the signal rather than 128+n.
+    shell.lock().await.signals().end_process_as_killed();
+
     Ok(exit_code)
 }
 

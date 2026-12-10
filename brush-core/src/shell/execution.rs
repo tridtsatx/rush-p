@@ -417,7 +417,7 @@ enum ParseCaching {
 
 /// Uses up a `return` that ended a script at the script's boundary. All other control flow is
 /// preserved.
-fn end_script_return(mut result: ExecutionResult) -> ExecutionResult {
+const fn end_script_return(mut result: ExecutionResult) -> ExecutionResult {
     if matches!(
         result.next_control_flow,
         ExecutionControlFlow::ReturnFromFunctionOrScript

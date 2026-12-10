@@ -1212,13 +1212,14 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
 
         let unmatched_glob = expansion.is_unmatched_glob();
         let mut paths = expansion.into_paths();
-        let mut ignored_every_match = false;
-        if let Some(globignore) = &globignore
+        let ignored_every_match = if let Some(globignore) = &globignore
             && pattern.has_glob_characters()
         {
             paths.retain(|path| !self.is_globignored(path, globignore));
-            ignored_every_match = paths.is_empty();
-        }
+            paths.is_empty()
+        } else {
+            false
+        };
 
         if (unmatched_glob || ignored_every_match)
             && self.shell.options().fail_expansion_on_globs_without_match
@@ -1238,8 +1239,8 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
         }
     }
 
-    /// Whether the shell's locale is UTF-8: the first of LC_ALL, LC_CTYPE and LANG that's set
-    /// names a UTF-8 codeset.
+    /// Whether the shell's locale is UTF-8: the first of `LC_ALL`, `LC_CTYPE` and `LANG` that's
+    /// set names a UTF-8 codeset.
     fn utf8_locale(&self) -> bool {
         ["LC_ALL", "LC_CTYPE", "LANG"]
             .into_iter()

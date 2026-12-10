@@ -385,7 +385,7 @@ async fn start_async_job<SE: extensions::ShellExtensions>(
 
 /// Whether an asynchronous list is a single simple command, which may start a program
 /// whose process ID `$!` then is.
-fn is_lone_simple_command(ao_list: &ast::AndOrList) -> bool {
+const fn is_lone_simple_command(ao_list: &ast::AndOrList) -> bool {
     ao_list.additional.is_empty()
         && !ao_list.first.bang
         && ao_list.first.timed.is_none()

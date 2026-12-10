@@ -140,7 +140,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ShoptCommand {
                     }
                 } else {
                     context
-                        .report_error(format_args!("{}: invalid shell option name", option_name))?;
+                        .report_error(format_args!("{option_name}: invalid shell option name"))?;
                     return_value = ExecutionResult::general_error();
                 }
             }

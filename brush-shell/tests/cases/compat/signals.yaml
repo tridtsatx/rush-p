@@ -15,7 +15,6 @@ cases:
       echo done
 
   - name: "trap runs for each signal that arrives between commands"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo got' USR1
       kill -USR1 $$
@@ -53,7 +52,6 @@ cases:
 
   # The process substitution signals the shell while `read` waits for its line.
   - name: "trapped signal doesn't interrupt read"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo got' USR1
       exec 3< <(sleep 0.5; kill -USR1 $$; sleep 0.3; echo line)
@@ -73,28 +71,24 @@ cases:
   # Default actions, non-interactive
   #
   - name: "SIGTERM ends a non-interactive shell, after its EXIT trap"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo exit-trap' EXIT
       kill -TERM $$
       echo after
 
   - name: "SIGINT ends a non-interactive shell, after its EXIT trap"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo exit-trap' EXIT
       kill -INT $$
       echo after
 
   - name: "SIGHUP ends a non-interactive shell, after its EXIT trap"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo exit-trap' EXIT
       kill -HUP $$
       echo after
 
   - name: "SIGUSR1 ends a non-interactive shell, after its EXIT trap"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo exit-trap' EXIT
       kill -USR1 $$
@@ -151,7 +145,6 @@ cases:
       cat log; rm log
 
   - name: "trap '' ignores SIGTERM"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap '' TERM
       kill -TERM $$
@@ -165,7 +158,6 @@ cases:
       "$BASH" -c 'trap "echo trapped" USR1; trap -p USR1; trap - USR1; kill -USR1 $$; echo after'
 
   - name: "SIGTERM ends the shell again after its trap is reset"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo t' TERM
       trap - TERM
@@ -227,14 +219,12 @@ cases:
   # runs once the subshell is done. (Untrapped, a non-interactive shell dies of a SIGINT
   # that arrives before it begins to wait.)
   - name: "signal sent to the shell isn't the subshell's"
-    known_failure: true # TODO(signals): a subshell shares its parent's signals
     stdin: |
       trap 'echo T' INT
       ( trap 'echo sub-int' INT; kill -INT $$; echo sub-after )
       echo "after=$?"
 
   - name: "a subshell resets the signal traps it inherits"
-    known_failure: true # TODO(signals): a subshell's own process isn't addressable apart from its parent's
     ignore_stderr: true # bash also reports the subshell's death; that's job reporting
     stdin: |
       trap 'echo T' USR1
@@ -242,7 +232,6 @@ cases:
       echo "after=$?"
 
   - name: "a subshell's own trap handles a signal sent to it"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       ( trap 'echo sub' USR1; kill -USR1 $BASHPID )
       echo "after=$?"
@@ -256,7 +245,6 @@ cases:
       echo "x=$x"
 
   - name: "a trapped signal sent to the shell waits for its subshell"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo T' TERM
       ( kill -TERM $$; echo sub-after )
@@ -264,7 +252,6 @@ cases:
 
   # bash dies at once, and its subshell goes on without it.
   - name: "a subshell goes on when the shell dies of a signal sent to it"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       ( kill -TERM $$; echo sub-after )
       echo "after=$?"
@@ -272,7 +259,6 @@ cases:
   # The inner subshell writes to a file, shown once it's there: bash's outer subshell dies at
   # once, and the shell's report would otherwise race the orphaned inner one's output.
   - name: "a signal sent to a subshell waits for the subshell it runs"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     ignore_stderr: true # bash also reports the subshell's death; that's job reporting
     stdin: |
       ( x=$BASHPID; ( kill -TERM $x; echo inner-after > inner.txt ); echo mid-after )
@@ -283,7 +269,6 @@ cases:
 
   # bash ignores SIGQUIT, and an interactive bash SIGTERM; its subshells don't.
   - name: "SIGQUIT ends a subshell, though the shell ignores it"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     ignore_stderr: true # bash also reports the subshell's death; that's job reporting
     stdin: |
       ( kill -QUIT $BASHPID; echo not-reached )
@@ -334,7 +319,6 @@ cases:
         echo "shell survives"
 
   - name: "a subshell has a BASHPID of its own"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       [ "$BASHPID" = "$$" ] && echo same
       ( [ "$BASHPID" != "$$" ] && echo differ )
@@ -382,14 +366,12 @@ cases:
       wait
 
   - name: "a subshell keeps the signals its parent ignores"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap '' USR1
       ( kill -USR1 $BASHPID; echo sub-alive )
       echo "after=$?"
 
   - name: "kill signals a background job running shell code"
-    known_failure: true # TODO(signals): a job running shell code can't be signalled
     stdin: |
       # Bounded, so that a shell that can't kill it doesn't wait forever.
       n=0; while [ "$n" -lt 20 ]; do sleep 0.1; n=$((n + 1)); done &
@@ -525,7 +507,6 @@ cases:
       #send:Ctrl+D
 
   - name: "INT trap runs and the loop goes on"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     pty: true
     ignore_stdout: true
     ignore_whitespace: true

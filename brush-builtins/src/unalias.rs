@@ -29,7 +29,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UnaliasCommand {
         } else {
             for alias in &self.aliases {
                 if context.shell.aliases_mut().remove(alias).is_none() {
-                    context.report_error(format_args!("{}: not found", alias))?;
+                    context.report_error(format_args!("{alias}: not found"))?;
                     exit_code = ExecutionResult::general_error();
                 }
             }

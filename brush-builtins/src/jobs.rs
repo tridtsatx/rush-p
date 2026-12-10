@@ -71,16 +71,16 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for JobsCommand {
             ids.extend(context.shell.jobs().jobs.iter().map(|job| job.id));
         } else {
             for spec in &self.job_specs {
-                match context.shell.jobs_mut().resolve_job_spec(spec) {
-                    Some(job) => ids.push(job.id),
-                    None => {
-                        writeln!(
-                            context.stderr(),
-                            "{}: {spec}: no such job",
-                            context.command_name
-                        )?;
-                        result = ExecutionResult::general_error();
-                    }
+                let id = context
+                    .shell
+                    .jobs_mut()
+                    .resolve_job_spec(spec)
+                    .map(|job| job.id);
+                if let Some(id) = id {
+                    ids.push(id);
+                } else {
+                    context.report_error(format_args!("{spec}: no such job"))?;
+                    result = ExecutionResult::general_error();
                 }
             }
         }

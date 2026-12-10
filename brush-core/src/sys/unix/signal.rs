@@ -119,6 +119,24 @@ pub(crate) fn chld_signal_listener() -> Result<tokio::signal::unix::Signal, erro
 
 pub use tokio::signal::ctrl_c as await_ctrl_c;
 
+/// Ends this process by `signal` with the signal's default action, so that its parent sees
+/// the signal. Returns if that action doesn't end the process.
+pub(crate) fn die_by(signal: Signal) {
+    let default = nix::sys::signal::SigAction::new(
+        nix::sys::signal::SigHandler::SigDfl,
+        nix::sys::signal::SaFlags::empty(),
+        nix::sys::signal::SigSet::empty(),
+    );
+
+    // SAFETY: restoring a signal's default action installs no handler. It fails for KILL
+    // and STOP, whose action is always the default.
+    let _ = unsafe { nix::sys::signal::sigaction(signal, &default) };
+    let mut blocked = nix::sys::signal::SigSet::empty();
+    blocked.add(signal);
+    let _ = blocked.thread_unblock();
+    let _ = nix::sys::signal::raise(signal);
+}
+
 pub(crate) fn mask_sigttou() -> Result<(), error::Error> {
     let ignore = nix::sys::signal::SigAction::new(
         nix::sys::signal::SigHandler::SigIgn,

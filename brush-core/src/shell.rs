@@ -472,6 +472,26 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
     pub(crate) const fn command_number(&self) -> usize {
         self.command_number
     }
+
+    /// What bash puts before an error it reports: the shell's (or the running script's)
+    /// name and, in a non-interactive shell, the line it is on, `bash: line 2: `. Empty
+    /// without a name.
+    pub fn error_prefix(&self) -> String {
+        let Some(shell_name) = self.current_shell_name() else {
+            return String::new();
+        };
+        let line = if self.options.interactive {
+            None
+        } else {
+            self.call_stack
+                .current_frame()
+                .and_then(|frame| frame.current_line())
+        };
+        match line {
+            Some(line) => std::format!("{shell_name}: line {line}: "),
+            None => std::format!("{shell_name}: "),
+        }
+    }
 }
 
 /// Snapshot of the state the last command left behind: `$?`, `PIPESTATUS`, and `$_`.

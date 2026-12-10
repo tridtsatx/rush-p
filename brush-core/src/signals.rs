@@ -146,7 +146,8 @@ impl SignalTarget {
     /// Reports how a background job's command started, once: the process ID of the program
     /// it started, or `None` if it runs something else.
     pub(crate) fn report_start(&self, pid: Option<sys::process::ProcessId>) {
-        if let Some(report) = lock(&self.start_report).take() {
+        let report = lock(&self.start_report).take();
+        if let Some(report) = report {
             *lock(&self.started_pid) = pid;
             let _ = report.send(pid);
         }
@@ -221,12 +222,24 @@ impl SignalTarget {
             state.ended_by = fatal;
         }
         self.update_news(&state);
+        drop(state);
         fatal
     }
 
     /// The signal that ended the shell, if one did.
     pub(crate) fn ended_by(&self) -> Option<sys::signal::Signal> {
         lock(&self.state).ended_by
+    }
+
+    /// Ends the process by the signal that ended this shell, if one did, as bash ends itself:
+    /// its parent then sees the signal rather than status 128+n. For a shell binary on its
+    /// way out. Returns if no signal ended the shell, where signals are only emulated
+    /// (Windows), or if the signal's default action doesn't end the process.
+    pub fn end_process_as_killed(&self) {
+        #[cfg(unix)]
+        if let Some(signal) = self.ended_by() {
+            sys::signal::die_by(signal);
+        }
     }
 
     /// Takes the lowest-numbered trapped signal that has arrived, if any.
@@ -241,6 +254,7 @@ impl SignalTarget {
                 .and_then(|n| sys::signal::Signal::try_from(n).ok());
         }
         self.update_news(&state);
+        drop(state);
         found
     }
 

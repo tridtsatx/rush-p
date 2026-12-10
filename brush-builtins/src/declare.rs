@@ -250,6 +250,94 @@ impl DeclareCommand {
         true
     }
 
+    /// What a declaration of `name` applies to: the name itself, or with `-n` absent, what
+    /// a nameref it names refers to (whose lookup is then anywhere). `None` once an invalid
+    /// one is reported.
+    fn declared_target(
+        &self,
+        context: &brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+        verb: DeclareVerb,
+        (name, assigned_index, initial_value): DeclaredName,
+        lookup: &mut EnvironmentLookup,
+    ) -> Result<Option<DeclaredName>, brush_core::Error> {
+        match change(&self.make_nameref) {
+            Some(true) => {
+                if let Some(ShellValueLiteral::Scalar(target)) = &initial_value
+                    && !valid_nameref_target(target)
+                {
+                    context.report_error(format_args!(
+                        "`{target}': invalid variable name for name reference"
+                    ))?;
+                    return Ok(None);
+                }
+                Ok(Some((name, assigned_index, initial_value)))
+            }
+            Some(false) => Ok(Some((name, assigned_index, initial_value))),
+            None => {
+                let is_nameref = context
+                    .shell
+                    .env()
+                    .get_using_policy(name.as_str(), *lookup)
+                    .is_some_and(ShellVariable::is_treated_as_nameref);
+                if !is_nameref {
+                    return Ok(Some((name, assigned_index, initial_value)));
+                }
+                *lookup = EnvironmentLookup::Anywhere;
+                let target = context.shell.env().resolve_nameref(&name).into_owned();
+                Ok(match env::split_element_name(&target) {
+                    // Like bash, without a value the attributes go to the whole array, except
+                    // that `readonly` refuses an element.
+                    Some(_) if matches!(verb, DeclareVerb::Readonly) && initial_value.is_none() => {
+                        context.report_error(format_args!("`{target}': not a valid identifier"))?;
+                        None
+                    }
+                    Some((array, _)) if initial_value.is_none() => {
+                        Some((array.to_owned(), assigned_index, initial_value))
+                    }
+                    _ => Some(through_nameref(target, assigned_index, initial_value)),
+                })
+            }
+        }
+    }
+
+    /// `local -I x[=v]` / `declare -I` (bash 5.0+): makes the local `name` a copy of the
+    /// nearest same-name variable in an enclosing scope, value and attributes, instead of
+    /// starting unset; `+=` appends to the inherited value. `false` with no same-name variable
+    /// anywhere, for ordinary creation to follow.
+    fn inherit_local(
+        &self,
+        context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+        verb: DeclareVerb,
+        name: &str,
+        indexed: bool,
+        initial_value: Option<&ShellValueLiteral>,
+        append: bool,
+    ) -> Result<bool, brush_core::Error> {
+        let inherited = context
+            .shell
+            .env()
+            .get_using_policy(name, EnvironmentLookup::Anywhere)
+            .cloned();
+        let Some(mut var) = inherited else {
+            return Ok(false);
+        };
+
+        self.apply_attributes_before_update(&mut var)?;
+        if let Some(initial_value) = initial_value {
+            var.assign(initial_value.clone(), append || indexed)?;
+        }
+        if context.shell.options().export_variables_on_modification && !var.value().is_array() {
+            var.export();
+        }
+        self.apply_attributes_after_update(&mut var, verb)?;
+
+        context
+            .shell
+            .env_mut()
+            .add(name, var, EnvironmentScope::Local)?;
+        Ok(true)
+    }
+
     fn process_declaration(
         &self,
         context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
@@ -298,87 +386,30 @@ impl DeclareCommand {
 
         // `-n` declares a name reference itself, whose value has to name a variable. Without
         // it, a declaration through a nameref applies to what the nameref refers to.
-        let (name, assigned_index, initial_value) = match change(&self.make_nameref) {
-            Some(true) => {
-                if let Some(ShellValueLiteral::Scalar(target)) = &initial_value
-                    && !valid_nameref_target(target)
-                {
-                    writeln!(
-                        context.stderr(),
-                        "{}: `{target}': invalid variable name for name reference",
-                        context.command_name
-                    )?;
-                    return Ok(false);
-                }
-                (name, assigned_index, initial_value)
-            }
-            Some(false) => (name, assigned_index, initial_value),
-            None => {
-                let is_nameref = context
-                    .shell
-                    .env()
-                    .get_using_policy(name.as_str(), lookup)
-                    .is_some_and(ShellVariable::is_treated_as_nameref);
-                if is_nameref {
-                    lookup = EnvironmentLookup::Anywhere;
-                    let target = context.shell.env().resolve_nameref(&name).into_owned();
-                    match env::split_element_name(&target) {
-                        // Like bash, without a value the attributes go to the whole array,
-                        // except that `readonly` refuses an element.
-                        Some(_)
-                            if matches!(verb, DeclareVerb::Readonly) && initial_value.is_none() =>
-                        {
-                            writeln!(
-                                context.stderr(),
-                                "{}: `{target}': not a valid identifier",
-                                context.command_name
-                            )?;
-                            return Ok(false);
-                        }
-                        Some((array, _)) if initial_value.is_none() => {
-                            (array.to_owned(), assigned_index, initial_value)
-                        }
-                        _ => through_nameref(target, assigned_index, initial_value),
-                    }
-                } else {
-                    (name, assigned_index, initial_value)
-                }
-            }
+        let Some((name, assigned_index, initial_value)) = self.declared_target(
+            context,
+            verb,
+            (name, assigned_index, initial_value),
+            &mut lookup,
+        )?
+        else {
+            return Ok(false);
         };
 
-        // `local -I x[=v]` / `declare -I` (bash 5.0+): the new local inherits
-        // value and attributes from the nearest same-name variable in an
-        // enclosing scope instead of starting unset; `+=` appends to the
-        // inherited value. With no same-name variable anywhere, fall through
-        // to ordinary creation.
-        if self.locals_inherit_from_prev_scope && create_var_local {
-            let inherited = context
-                .shell
-                .env()
-                .get_using_policy(name.as_str(), EnvironmentLookup::Anywhere)
-                .cloned();
-
-            if let Some(mut var) = inherited {
-                self.apply_attributes_before_update(&mut var)?;
-
-                if let Some(initial_value) = initial_value {
-                    var.assign(initial_value, append || assigned_index.is_some())?;
-                }
-
-                if context.shell.options().export_variables_on_modification
-                    && !var.value().is_array()
-                {
-                    var.export();
-                }
-
-                self.apply_attributes_after_update(&mut var, verb)?;
-
-                context
-                    .shell
-                    .env_mut()
-                    .add(name, var, EnvironmentScope::Local)?;
-                return Ok(true);
-            }
+        // `local -I x[=v]` / `declare -I` (bash 5.0+): the new local inherits value and
+        // attributes from the nearest same-name variable in an enclosing scope.
+        if self.locals_inherit_from_prev_scope
+            && create_var_local
+            && self.inherit_local(
+                context,
+                verb,
+                &name,
+                assigned_index.is_some(),
+                initial_value.as_ref(),
+                append,
+            )?
+        {
+            return Ok(true);
         }
 
         // Look up the variable.
@@ -766,6 +797,9 @@ impl DeclareCommand {
 fn valid_nameref_target(target: &str) -> bool {
     env::valid_variable_name(env::split_element_name(target).map_or(target, |(array, _)| array))
 }
+
+/// A declaration's name, the subscript it assigns, and the value it assigns.
+type DeclaredName = (String, Option<String>, Option<ShellValueLiteral>);
 
 /// Retargets a declaration at the variable a name reference refers to; for an array element
 /// (`a[1]`), its value goes to that element.
