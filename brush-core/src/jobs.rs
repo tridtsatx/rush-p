@@ -27,6 +27,9 @@ pub struct JobManager {
     /// In a subshell, its parent's jobs as they were when it started: `jobs` lists them, as
     /// bash's does in `$(jobs -p)` or `jobs | wc -l`, though the subshell can't wait for them.
     pub parent_jobs: Arc<Vec<JobListing>>,
+
+    /// The process ID of the last background job started (`$!`), kept once the job is gone.
+    last_background_pid: Option<sys::process::ProcessId>,
 }
 
 /// A job as `jobs` lists it, without the job itself.
@@ -152,7 +155,18 @@ impl JobManager {
         Self {
             jobs: Vec::new(),
             parent_jobs,
+            last_background_pid: self.last_background_pid,
         }
+    }
+
+    /// The process ID of the last background job started (`$!`), if any.
+    pub const fn last_background_pid(&self) -> Option<sys::process::ProcessId> {
+        self.last_background_pid
+    }
+
+    /// Records the process ID of a background job just started.
+    pub(crate) const fn set_last_background_pid(&mut self, pid: Option<sys::process::ProcessId>) {
+        self.last_background_pid = pid;
     }
 
     /// Returns the job with the given process ID (`$!` of the job), if any.
@@ -433,6 +447,13 @@ impl Job {
         self
     }
 
+    /// The process ID of the program a background job runs on its own (`prog &`), if it
+    /// is that kind of job.
+    pub fn program_pid(&self) -> Option<sys::process::ProcessId> {
+        let shell = self.shell.as_ref()?;
+        self.pid.filter(|pid| *pid != shell.pid())
+    }
+
     /// Gives the job the process ID of the program its shell started.
     pub(crate) const fn set_pid(&mut self, pid: sys::process::ProcessId) {
         self.pid = Some(pid);
@@ -645,8 +666,20 @@ impl Job {
     /// # Arguments
     ///
     /// * `signal` - The signal to send to the job.
-    pub fn kill(&mut self, signal: traps::TrapSignal) -> Result<(), error::Error> {
-        // A background job's shell takes the signal, and its processes go with it.
+    /// * `signaler` - Sends the signal to a background job's program (see below).
+    ///
+    /// A background job that runs a program of its own (`prog &`, whose `$!` is the
+    /// program's) passes the signal to the program, which may trap it, as in bash; the job
+    /// ends when the program does. Any other background job's shell takes the signal (a
+    /// shell running in-process), and its processes go with it if it ends.
+    pub fn kill(
+        &mut self,
+        signal: traps::TrapSignal,
+        signaler: &impl crate::extensions::ProcessSignaler,
+    ) -> Result<(), error::Error> {
+        if let Some(pid) = self.program_pid() {
+            return signaler.signal_process(pid, signal);
+        }
         if let Some(shell) = &self.shell {
             let traps::TrapSignal::Signal(signal) = signal else {
                 return Err(error::ErrorKind::InvalidSignal(signal.to_string()).into());

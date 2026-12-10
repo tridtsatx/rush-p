@@ -136,13 +136,14 @@ fn send(
     target: &str,
     sending: Sending,
 ) -> Result<(), String> {
+    let signaler = context.shell.process_signaler().clone();
     if target.starts_with('%') {
         let Some(job) = context.shell.jobs_mut().resolve_job_spec(target) else {
             return Err(format!("{target}: no such job"));
         };
         let outcome = match sending {
             Sending::Check => job.check_signalable(),
-            Sending::Signal(signal) => job.kill(signal),
+            Sending::Signal(signal) => job.kill(signal, &signaler),
         };
         return outcome.map_err(|error| format!("{target}: {}", describe(&error)));
     }
@@ -160,7 +161,7 @@ fn send(
     if let Some(job) = context.shell.jobs_mut().job_by_pid(pid) {
         return match sending {
             Sending::Check => job.check_signalable(),
-            Sending::Signal(signal) => job.kill(signal),
+            Sending::Signal(signal) => job.kill(signal, &signaler),
         }
         .map_err(|error| process_error(&error));
     }
@@ -175,7 +176,6 @@ fn send(
         .map_err(|error| process_error(&error));
     }
 
-    let signaler = context.shell.process_signaler();
     match sending {
         Sending::Check => signaler.check_process(pid),
         Sending::Signal(signal) => signaler.signal_process(pid, signal),

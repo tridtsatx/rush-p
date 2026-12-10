@@ -371,6 +371,8 @@ async fn start_async_job<SE: extensions::ShellExtensions>(
         job.set_pid(pid);
     }
     let job_formatted = job.to_pid_style_string();
+    let pid = job.representative_pid();
+    shell.jobs_mut().set_last_background_pid(pid);
 
     if shell.options().interactive && !shell.is_subshell() {
         writeln!(params.stderr(shell), "{job_formatted}")?;
@@ -2229,9 +2231,9 @@ mod tests {
         sizes.push((
             "SimpleCommand::execute_in_pipeline",
             size_of_val(&*future),
-            // The shell is in it by value: 16 bytes of it are the signal target and the
-            // parent's job listing.
-            3088,
+            // The shell is in it by value: 24 bytes of it are the signal target, the
+            // parent's job listing and `$!`.
+            3096,
         ));
         drop(future);
 
