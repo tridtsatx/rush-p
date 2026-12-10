@@ -3671,6 +3671,7 @@ dependencies = [
  "rush-p-parser",
  "rush-p-winnow-args-adapter",
  "strum",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

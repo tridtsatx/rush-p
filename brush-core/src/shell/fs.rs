@@ -7,7 +7,9 @@ use normalize_path::NormalizePath as _;
 use crate::{
     ExecutionParameters, ShellFd,
     env::{EnvironmentLookup, EnvironmentScope},
-    error, openfiles, pathsearch,
+    error,
+    extensions::{Device, MappedPath, PathMapper as _},
+    openfiles, pathsearch,
     sys::users,
     variables,
 };
@@ -204,8 +206,12 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// * `name` - The name of the command.
     pub fn resolve_external_command(&mut self, name: &str) -> Option<PathBuf> {
         if crate::sys::fs::contains_path_separator(name) {
+            let path = match self.path_mapper.map_path(Path::new(name)) {
+                MappedPath::Path(path) => path.into_owned(),
+                MappedPath::Device(_) => PathBuf::from(name),
+            };
             Some(crate::sys::fs::resolve_executable_path(
-                PathBuf::from(name),
+                path,
                 self.working_dir(),
             ))
         } else {
@@ -213,13 +219,32 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         }
     }
 
-    /// Gets the absolute form of the given path.
+    /// Gets the absolute form of the given path, as the shell's
+    /// [`PathMapper`](crate::extensions::PathMapper) maps it. A device the shell emulates
+    /// keeps its path, made absolute: the shell tests and opens it as the device, never
+    /// as a file there (see [`Self::emulated_device`]).
     ///
     /// # Arguments
     ///
     /// * `path` - The path to get the absolute form of.
     pub fn absolute_path(&self, path: impl AsRef<Path>) -> PathBuf {
         let path = path.as_ref();
+        match self.path_mapper.map_path(path) {
+            MappedPath::Path(mapped) => self.absolute_unmapped_path(&mapped),
+            MappedPath::Device(_) => self.absolute_unmapped_path(path),
+        }
+    }
+
+    /// The device the shell emulates for `path`, if its
+    /// [`PathMapper`](crate::extensions::PathMapper) maps it to one.
+    pub(crate) fn emulated_device(&self, path: &Path) -> Option<Device> {
+        match self.path_mapper.map_path(path) {
+            MappedPath::Device(device) => Some(device),
+            MappedPath::Path(_) => None,
+        }
+    }
+
+    fn absolute_unmapped_path(&self, path: &Path) -> PathBuf {
         if path.as_os_str().is_empty() || path.is_absolute() {
             path.to_owned()
         } else {
@@ -232,27 +257,44 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// # Arguments
     ///
     /// * `options` - The options to use opening the file.
+    /// * `for_writing` - Whether the file is opened to be written; a device the shell
+    ///   emulates then discards what is written instead of producing data to read.
     /// * `path` - The path to the file to open; may be relative to the shell's working directory.
     /// * `params` - Execution parameters.
     pub(crate) fn open_file(
         &self,
         options: &std::fs::OpenOptions,
+        for_writing: bool,
         path: impl AsRef<Path>,
         params: &ExecutionParameters,
     ) -> Result<openfiles::OpenFile, std::io::Error> {
+        let path = path.as_ref();
+
+        // See if this is a reference to a file descriptor, as the script wrote it (on
+        // Windows, `/dev/stdout` isn't absolute, and making it so would hide it). These
+        // paths should reflect the shell's current execution fds, which can differ from
+        // the host process fds after redirections like here-docs.
+        if let Some(fd_num) = shell_fd_path_to_fd(path)
+            && let Some(open_file) = params.try_fd(self, fd_num)
+        {
+            return Ok(open_file);
+        }
+
+        let path = match self.path_mapper.map_path(path) {
+            MappedPath::Path(path) => path,
+            MappedPath::Device(device) => return device.open(for_writing),
+        };
+
         // Give platform-specific code a chance to handle special files
         // (e.g. /dev/null on Windows, which needs to open NUL instead).
         // This is checked before absolute_path so that paths like /dev/null
         // are intercepted on platforms where they aren't valid native paths.
-        if let Some(result) = crate::sys::fs::try_open_special_open_file(path.as_ref()) {
+        if let Some(result) = crate::sys::fs::try_open_special_open_file(&path) {
             return result;
         }
 
-        let path_to_open = self.absolute_path(path.as_ref());
+        let path_to_open = self.absolute_unmapped_path(&path);
 
-        // See if this is a reference to a file descriptor. These paths should
-        // reflect the shell's current execution fds, which can differ from the
-        // host process fds after redirections like here-docs.
         if let Some(fd_num) = shell_fd_path_to_fd(&path_to_open)
             && let Some(open_file) = params.try_fd(self, fd_num)
         {

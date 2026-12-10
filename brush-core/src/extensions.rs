@@ -1,7 +1,10 @@
 //! Definition of shell behavior traits and defaults.
 
+use std::borrow::Cow;
+use std::path::Path;
+
 use crate::{
-    Shell, error, extensions,
+    Shell, error, extensions, openfiles,
     processes::{ChildProcess, LaunchRequest},
     sys,
     tasks::TaskHandle,
@@ -16,6 +19,8 @@ pub trait ShellExtensions: Clone + Default + Send + Sync + 'static {
     type ProcessLauncher: ProcessLauncher;
     /// Type of the task spawner implementation.
     type TaskSpawner: TaskSpawner;
+    /// Type of the path mapper implementation.
+    type PathMapper: PathMapper;
 }
 
 /// Shell extensions implementation constructed from component types.
@@ -24,16 +29,18 @@ pub struct ShellExtensionsImpl<
     EF: ErrorFormatter = DefaultErrorFormatter,
     PL: ProcessLauncher = DefaultProcessLauncher,
     TS: TaskSpawner = DefaultTaskSpawner,
+    PM: PathMapper = DefaultPathMapper,
 > {
-    _marker: std::marker::PhantomData<(EF, PL, TS)>,
+    _marker: std::marker::PhantomData<(EF, PL, TS, PM)>,
 }
 
-impl<EF: ErrorFormatter, PL: ProcessLauncher, TS: TaskSpawner> ShellExtensions
-    for ShellExtensionsImpl<EF, PL, TS>
+impl<EF: ErrorFormatter, PL: ProcessLauncher, TS: TaskSpawner, PM: PathMapper> ShellExtensions
+    for ShellExtensionsImpl<EF, PL, TS, PM>
 {
     type ErrorFormatter = EF;
     type ProcessLauncher = PL;
     type TaskSpawner = TS;
+    type PathMapper = PM;
 }
 
 /// Default shell extensions implementation.
@@ -198,6 +205,90 @@ impl TaskSpawner for DefaultTaskSpawner {
         sys::tasks::spawn_blocking(future)
     }
 }
+
+/// Trait for mapping the paths a script names to the host's own.
+///
+/// The shell asks it about every path it resolves itself: the target of `cd`, of a
+/// redirection, of `source`, of a file test (`test -e`), and a command name that is a
+/// path. A host whose file system lacks paths that scripts take for granted maps them:
+/// for example, on Windows, `/tmp` to the user's temporary directory, and `/dev/zero`
+/// to a [`Device`] the shell emulates.
+///
+/// Paths the shell handles itself are never mapped: `/dev/stdin`, `/dev/stdout`,
+/// `/dev/stderr` and `/dev/fd/N`, while the descriptor is open in the shell. Nor are
+/// the arguments of external commands and builtins: those are the host's to map, if it
+/// wants to, in its launcher and its own builtins.
+pub trait PathMapper: Clone + Default + Send + Sync + 'static {
+    /// Maps a path as the script wrote it, before a relative one is made absolute
+    /// against the working directory.
+    ///
+    /// By default, every path is left as it is.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path, as the script wrote it.
+    fn map_path<'a>(&self, path: &'a Path) -> MappedPath<'a> {
+        MappedPath::Path(Cow::Borrowed(path))
+    }
+}
+
+/// What a [`PathMapper`] maps a path to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MappedPath<'a> {
+    /// A path in the host's file system; a relative one is relative to the working
+    /// directory.
+    Path(Cow<'a, Path>),
+    /// A device the host has no file for, which the shell emulates.
+    Device(Device),
+}
+
+/// A character device the shell emulates for a host that has no file for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Device {
+    /// Discards what is written; reads end at once (`/dev/null`).
+    Null,
+    /// Reads as endless zero bytes; discards what is written (`/dev/zero`).
+    Zero,
+    /// Reads as endless random bytes; discards what is written (`/dev/urandom`).
+    Random,
+}
+
+impl Device {
+    /// Opens the device, to be written (every device then discards what it gets) or
+    /// read. Reading an endless one goes through a pipe that a thread keeps full until
+    /// the last reader closes it; the thread blocks while nobody reads.
+    pub(crate) fn open(self, for_writing: bool) -> Result<openfiles::OpenFile, std::io::Error> {
+        if for_writing || self == Self::Null {
+            return sys::fs::open_null().map_err(std::io::Error::other);
+        }
+        let fill: fn(&mut [u8]) = match self {
+            Self::Null | Self::Zero => |_| (),
+            Self::Random => |block| rand::fill(block),
+        };
+        let (reader, mut writer) = sys::pipes::pipe()?;
+        std::thread::Builder::new()
+            .name("rush-p device".into())
+            .spawn(move || {
+                use std::io::Write as _;
+                let mut block = [0u8; 4096];
+                // Ends with an error once the last reader is gone.
+                loop {
+                    fill(&mut block);
+                    if writer.write_all(&block).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(reader.into())
+    }
+}
+
+/// Default path mapper implementation: leaves every path as it is.
+#[derive(Clone, Default)]
+pub struct DefaultPathMapper;
+
+impl PathMapper for DefaultPathMapper {}
 
 /// Trait for placeholder behavior (stub for future extension).
 pub trait PlaceholderBehavior: Clone + Default + Send + Sync + 'static {}

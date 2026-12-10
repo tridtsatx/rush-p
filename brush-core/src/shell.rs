@@ -69,6 +69,10 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     #[cfg_attr(feature = "serde", serde(skip, default = "default_task_spawner"))]
     task_spawner: SE::TaskSpawner,
 
+    /// Injected path mapper.
+    #[cfg_attr(feature = "serde", serde(skip, default = "default_path_mapper"))]
+    path_mapper: SE::PathMapper,
+
     /// The builtins' state; see [`crate::ExecutionContext::state_mut`].
     #[cfg_attr(feature = "serde", serde(skip, default))]
     builtin_states: builtins::BuiltinStates,
@@ -169,6 +173,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             error_formatter: self.error_formatter.clone(),
             process_launcher: self.process_launcher.clone(),
             task_spawner: self.task_spawner.clone(),
+            path_mapper: self.path_mapper.clone(),
             builtin_states: self.builtin_states.clone(),
             traps: self.traps.clone(),
             open_files: self.open_files.clone(),
@@ -239,6 +244,7 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
             error_formatter: options.error_formatter,
             process_launcher: options.process_launcher,
             task_spawner: options.task_spawner,
+            path_mapper: options.path_mapper,
             builtin_states: builtins::BuiltinStates::default(),
             open_files: openfiles::OpenFiles::new(),
             options: runtime_options,
@@ -393,6 +399,18 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
     /// Returns the launcher that starts the processes the shell runs.
     pub const fn process_launcher(&self) -> &SE::ProcessLauncher {
         &self.process_launcher
+    }
+
+    /// Returns the launcher that starts the processes the shell runs, to change it:
+    /// for example, for a subshell whose processes should start differently from its
+    /// parent's.
+    pub const fn process_launcher_mut(&mut self) -> &mut SE::ProcessLauncher {
+        &mut self.process_launcher
+    }
+
+    /// Returns the mapper from the paths a script names to the host's own.
+    pub const fn path_mapper(&self) -> &SE::PathMapper {
+        &self.path_mapper
     }
 
     /// Returns the spawner that starts the tasks the shell runs concurrently with
@@ -635,6 +653,11 @@ fn default_error_formatter<EF: extensions::ErrorFormatter>() -> EF {
 #[cfg(feature = "serde")]
 fn default_process_launcher<PL: extensions::ProcessLauncher>() -> PL {
     PL::default()
+}
+
+#[cfg(feature = "serde")]
+fn default_path_mapper<PM: extensions::PathMapper>() -> PM {
+    PM::default()
 }
 
 #[cfg(feature = "serde")]

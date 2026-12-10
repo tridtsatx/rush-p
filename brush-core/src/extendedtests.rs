@@ -77,6 +77,38 @@ async fn apply_unary_predicate(
     apply_unary_predicate_to_str(op, expanded_operand.as_str(), shell, params)
 }
 
+/// The result of file test `op` on a device the shell emulates (see
+/// [`crate::extensions::Device`]): an existing character device anyone may read and
+/// write, like `/dev/null`. `None` for a test that isn't about a file.
+const fn test_emulated_device(op: &ast::UnaryPredicate) -> Option<bool> {
+    match op {
+        ast::UnaryPredicate::FileExists
+        | ast::UnaryPredicate::FileExistsAndIsCharSpecialFile
+        | ast::UnaryPredicate::FileExistsAndIsReadable
+        | ast::UnaryPredicate::FileExistsAndIsWritable => Some(true),
+        ast::UnaryPredicate::FileExistsAndIsBlockSpecialFile
+        | ast::UnaryPredicate::FileExistsAndIsDir
+        | ast::UnaryPredicate::FileExistsAndIsRegularFile
+        | ast::UnaryPredicate::FileExistsAndIsSetgid
+        | ast::UnaryPredicate::FileExistsAndIsSymlink
+        | ast::UnaryPredicate::FileExistsAndHasStickyBit
+        | ast::UnaryPredicate::FileExistsAndIsFifo
+        | ast::UnaryPredicate::FileExistsAndIsNotZeroLength
+        | ast::UnaryPredicate::FileExistsAndIsSetuid
+        | ast::UnaryPredicate::FileExistsAndIsExecutable
+        | ast::UnaryPredicate::FileExistsAndOwnedByEffectiveGroupId
+        | ast::UnaryPredicate::FileExistsAndModifiedSinceLastRead
+        | ast::UnaryPredicate::FileExistsAndOwnedByEffectiveUserId
+        | ast::UnaryPredicate::FileExistsAndIsSocket => Some(false),
+        ast::UnaryPredicate::FdIsOpenTerminal
+        | ast::UnaryPredicate::ShellOptionEnabled
+        | ast::UnaryPredicate::ShellVariableIsSetAndAssigned
+        | ast::UnaryPredicate::ShellVariableIsSetAndNameRef
+        | ast::UnaryPredicate::StringHasZeroLength
+        | ast::UnaryPredicate::StringHasNonZeroLength => None,
+    }
+}
+
 #[expect(clippy::too_many_lines)]
 pub(crate) fn apply_unary_predicate_to_str(
     op: &ast::UnaryPredicate,
@@ -84,6 +116,13 @@ pub(crate) fn apply_unary_predicate_to_str(
     shell: &Shell<impl extensions::ShellExtensions>,
     params: &ExecutionParameters,
 ) -> Result<bool, error::Error> {
+    if let Some(result) = shell
+        .emulated_device(Path::new(operand))
+        .and_then(|_| test_emulated_device(op))
+    {
+        return Ok(result);
+    }
+
     match op {
         ast::UnaryPredicate::StringHasNonZeroLength => Ok(!operand.is_empty()),
         ast::UnaryPredicate::StringHasZeroLength => Ok(operand.is_empty()),
