@@ -43,6 +43,9 @@ pub trait ShellState {
     /// Returns the shell's job manager.
     fn jobs(&self) -> &jobs::JobManager;
 
+    /// Returns where the signals sent to the shell arrive.
+    fn signals(&self) -> &std::sync::Arc<crate::signals::SignalTarget>;
+
     /// Returns a mutable reference to the shell's job manager.
     fn jobs_mut(&mut self) -> &mut jobs::JobManager;
 

@@ -1,6 +1,9 @@
 //! Trap handling for the shell.
 
-use crate::{ExecutionParameters, ExecutionResult, ProcessGroupPolicy, error, traps::TrapSignal};
+use crate::signals::{self, Disposition};
+use crate::{
+    ExecutionParameters, ExecutionResult, ProcessGroupPolicy, SourceInfo, error, traps::TrapSignal,
+};
 
 impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// Runs any exit steps for the shell.
@@ -15,13 +18,21 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// Invokes the `EXIT` trap handler, if any. If the handler exits the shell, returns
     /// the status it exits with, having made it the shell's last exit status.
     pub(crate) async fn run_exit_trap(&mut self) -> Result<Option<u8>, error::Error> {
+        let params = self.default_exec_params();
+        self.run_exit_trap_with(&params).await
+    }
+
+    /// [`Self::run_exit_trap`] with the given parameters: a subshell's, whose output may be
+    /// redirected.
+    pub(crate) async fn run_exit_trap_with(
+        &mut self,
+        params: &ExecutionParameters,
+    ) -> Result<Option<u8>, error::Error> {
         if !self.traps.handles(TrapSignal::Exit) {
             return Ok(None);
         }
 
-        let result = self
-            .invoke_trap_handler(TrapSignal::Exit, &self.default_exec_params())
-            .await?;
+        let result = Box::pin(self.invoke_trap_handler(TrapSignal::Exit, params)).await?;
 
         if result.is_exit() {
             let status = result.exit_code.into();
@@ -29,6 +40,85 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
             Ok(Some(status))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Ends a subshell: runs its own `EXIT` trap, which may change its status.
+    ///
+    /// # Arguments
+    ///
+    /// * `result` - What the subshell's commands came to.
+    /// * `params` - The subshell's execution parameters.
+    pub(crate) async fn finish_subshell(
+        &mut self,
+        mut result: Result<ExecutionResult, error::Error>,
+        params: &ExecutionParameters,
+    ) -> Result<ExecutionResult, error::Error> {
+        if let Ok(Some(status)) = self.run_exit_trap_with(params).await
+            && let Ok(result) = &mut result
+        {
+            result.exit_code = status.into();
+        }
+        result
+    }
+
+    /// Sets the trap for `signal`: `command` runs when it arrives; an empty one ignores it.
+    ///
+    /// # Arguments
+    ///
+    /// * `signal` - The signal (or pseudo-signal, such as `EXIT`) to trap.
+    /// * `command` - The command to run.
+    /// * `source_info` - Where the trap was set.
+    pub fn set_trap(&mut self, signal: TrapSignal, command: String, source_info: SourceInfo) {
+        if let TrapSignal::Signal(signal) = signal {
+            let disposition = if command.is_empty() {
+                Disposition::Ignored
+            } else {
+                Disposition::Trapped
+            };
+            self.signals.set_disposition(signal, disposition);
+        }
+        self.traps.register_handler(signal, command, source_info);
+    }
+
+    /// Resets the trap for `signal` to its default.
+    ///
+    /// # Arguments
+    ///
+    /// * `signal` - The signal (or pseudo-signal) whose trap to remove.
+    pub fn remove_trap(&mut self, signal: TrapSignal) {
+        if let TrapSignal::Signal(signal) = signal {
+            self.signals.set_disposition(signal, Disposition::Default);
+        }
+        self.traps.remove_handlers(signal);
+    }
+
+    /// Acts on the signals sent to the shell since it last looked: runs the trap of each
+    /// trapped one, lowest number first. Returns the result to leave the shell with, if a
+    /// signal ends it (status 128+n) or a trap exits it.
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - Execution parameters for the traps.
+    pub(crate) async fn act_on_signals(
+        &mut self,
+        params: &ExecutionParameters,
+    ) -> Result<Option<ExecutionResult>, error::Error> {
+        if !self.signals.has_news() {
+            return Ok(None);
+        }
+        loop {
+            if let Some(signal) = self.signals.take_fatal() {
+                return Ok(Some(signals::killed_by(signal)));
+            }
+            let Some(signal) = self.signals.take_pending() else {
+                return Ok(None);
+            };
+            let result =
+                Box::pin(self.invoke_trap_handler(TrapSignal::Signal(signal), params)).await?;
+            if result.is_exit() {
+                return Ok(Some(result));
+            }
         }
     }
 
@@ -80,6 +170,11 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         let Some(handler) = self.traps.get_handler(signal).cloned() else {
             return Ok(ExecutionResult::success());
         };
+
+        // A subshell's parent's `EXIT` and signal traps are not the subshell's own.
+        if handler.inherited && matches!(signal, TrapSignal::Exit | TrapSignal::Signal(_)) {
+            return Ok(ExecutionResult::success());
+        }
 
         let mut params = params.clone();
         params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;

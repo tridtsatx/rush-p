@@ -484,6 +484,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         self,
         builtin: builtins::Registration<SE>,
     ) -> Result<ExecutionSpawnResult, error::Error> {
+        // A background job's command runs in the shell: `$!` is the shell's.
+        self.shell.report_start(None);
         match self.shell {
             ShellForCommand::OwnedShell { target, .. } => {
                 Ok(Self::execute_via_builtin_in_owned_shell(
@@ -556,6 +558,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         self,
         func_registration: functions::Registration,
     ) -> Result<ExecutionSpawnResult, error::Error> {
+        self.shell.report_start(None);
         match self.shell {
             ShellForCommand::OwnedShell { target, .. } => {
                 Ok(Self::execute_via_function_in_owned_shell(
@@ -739,7 +742,11 @@ pub(crate) fn execute_external_command(
     );
 
     match context.shell.process_launcher().spawn(request) {
-        Ok(child) => Ok(ExecutionSpawnResult::StartedProcess(child)),
+        Ok(child) => {
+            // A background job's command started a program: `$!` is its.
+            context.shell.report_start(child.pid());
+            Ok(ExecutionSpawnResult::StartedProcess(child))
+        }
         Err(spawn_err) => {
             if context.shell.options().interactive {
                 sys::terminal::move_self_to_foreground()?;

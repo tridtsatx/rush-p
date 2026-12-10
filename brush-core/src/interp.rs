@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::arithmetic::{self, ExpandAndEvaluate};
 use crate::commands::{self, CommandArg};
 use crate::env::{EnvironmentLookup, EnvironmentScope, valid_variable_name};
-use crate::extensions::TaskSpawner as _;
+use crate::extensions::{ProcessLauncher as _, ProcessSignaler as _, TaskSpawner as _};
 use crate::openfiles::{OpenFile, OpenFiles};
 use crate::results::{
     ExecutionExitCode, ExecutionResult, ExecutionSpawnResult, ExecutionWaitResult,
@@ -19,7 +19,7 @@ use crate::variables::{
 };
 use crate::{
     ShellFd, builtins, error, expansion, extendedtests, extensions, ioutils, jobs, openfiles, sys,
-    tasks, timing,
+    tasks, timing, traps,
 };
 
 /// Encapsulates the context of execution in a command pipeline.
@@ -251,12 +251,8 @@ impl Execute for ast::CompoundList {
             let run_async = matches!(sep, ast::SeparatorOperator::Async);
 
             if run_async {
-                let job = spawn_async_ao_list_in_task(ao_list, shell, params);
-                let job_formatted = job.to_pid_style_string();
-
-                if shell.options().interactive && !shell.is_subshell() {
-                    writeln!(params.stderr(shell), "{job_formatted}")?;
-                }
+                // Boxed: a rare path, kept out of every list's future.
+                Box::pin(start_async_job(ao_list, shell, params)).await?;
 
                 result = ExecutionResult::success();
             } else {
@@ -293,11 +289,18 @@ fn spawn_compound_in_subshell<SE: extensions::ShellExtensions>(
     })
 }
 
+/// Starts an asynchronous list (`cmd &`) as a background job: a subshell of its own, run as a
+/// task. The job gets the subshell's pseudo process ID; for a lone simple command, the
+/// returned receiver yields the process ID of the program it starts, if it starts one, which
+/// `$!` is then, as in bash.
 fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
     ao_list: &ast::AndOrList,
     shell: &'a mut Shell<SE>,
     params: &ExecutionParameters,
-) -> &'a jobs::Job {
+) -> (
+    &'a mut jobs::Job,
+    Option<tokio::sync::oneshot::Receiver<Option<sys::process::ProcessId>>>,
+) {
     // Clone the inputs.
     let mut cloned_shell = shell.clone();
     let mut cloned_params = params.clone();
@@ -306,24 +309,82 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
     // Mark the child shell as not interactive; we don't want it messing with the terminal too much.
     cloned_shell.options_mut().interactive = false;
 
+    // Its processes start where they can be ended together if a signal ends the job.
+    *cloned_shell.process_launcher_mut() = shell.process_launcher().for_background_job();
+
+    let start = is_lone_simple_command(ao_list).then(|| {
+        let (report, start) = tokio::sync::oneshot::channel();
+        cloned_shell.signals().expect_start_report(report);
+        start
+    });
+
     // Redirect stdin to null, per spec.
     if let Ok(null) = openfiles::null() {
         cloned_params.set_fd(openfiles::OpenFiles::STDIN_FD, null);
     }
 
+    let target = cloned_shell.signals().clone();
+    target.register_job_shell();
+
     // The job runs in a shell of its own, so only its status leaves it.
     let join_handle = shell.task_spawner().spawn(async move {
-        let result = cloned_ao_list
-            .execute(&mut cloned_shell, &cloned_params)
-            .await;
+        let signals = cloned_shell.signals().clone();
+        let result = crate::signals::until_ended(
+            &signals,
+            cloned_ao_list.execute(&mut cloned_shell, &cloned_params),
+        )
+        .await;
+        // Ended by a signal: so are its processes, and the program a lone command started
+        // gets the signal too, as `$!` would in bash (a no-op if the launcher ended it).
+        if let Some(signal) = signals.ended_by() {
+            let signal = traps::TrapSignal::Signal(signal);
+            cloned_shell.process_launcher().stop(signal).await;
+            if let Some(pid) = signals.started_pid() {
+                let _ = cloned_shell.process_signaler().signal_process(pid, signal);
+            }
+        }
+        let result = Box::pin(cloned_shell.finish_subshell(result, &cloned_params)).await;
         Ok(cloned_shell.end_subshell(result, || cloned_params.try_stderr(&cloned_shell)))
     });
 
-    shell.jobs_mut().add_as_current(jobs::Job::new(
+    let job = jobs::Job::new(
         [jobs::JobTask::Internal(join_handle)],
         ao_list.to_string(),
         jobs::JobState::Running,
-    ))
+    )
+    .in_shell(target);
+    (shell.jobs_mut().add_as_current(job), start)
+}
+
+/// Starts an asynchronous list as a background job ([`spawn_async_ao_list_in_task`]) and
+/// waits until its command has started, for `$!`.
+async fn start_async_job<SE: extensions::ShellExtensions>(
+    ao_list: &ast::AndOrList,
+    shell: &mut Shell<SE>,
+    params: &ExecutionParameters,
+) -> Result<(), error::Error> {
+    let (job, start) = spawn_async_ao_list_in_task(ao_list, shell, params);
+    // A lone command's job is known by its program's process ID, once started.
+    if let Some(start) = start
+        && let Ok(Some(pid)) = start.await
+    {
+        job.set_pid(pid);
+    }
+    let job_formatted = job.to_pid_style_string();
+
+    if shell.options().interactive && !shell.is_subshell() {
+        writeln!(params.stderr(shell), "{job_formatted}")?;
+    }
+    Ok(())
+}
+
+/// Whether an asynchronous list is a single simple command, which may start a program
+/// whose process ID `$!` then is.
+fn is_lone_simple_command(ao_list: &ast::AndOrList) -> bool {
+    ao_list.additional.is_empty()
+        && !ao_list.first.bang
+        && ao_list.first.timed.is_none()
+        && matches!(ao_list.first.seq.as_slice(), [ast::Command::Simple(_)])
 }
 
 #[async_trait::async_trait]
@@ -450,6 +511,16 @@ impl Execute for ast::Pipeline {
         // Apply errexit if not suppressed (and not negated)
         if !params.suppress_errexit && !self.bang {
             shell.apply_errexit_if_enabled(&mut result);
+        }
+
+        // Act on the signals sent to the shell meanwhile: their traps run now, after the
+        // pipeline, as in bash; or one ends the shell.
+        // (Boxed: a rare path, kept out of every pipeline's future.)
+        if shell.signals().has_news()
+            && let Some(leave) = Box::pin(shell.act_on_signals(&params)).await?
+        {
+            result = leave;
+            shell.set_last_exit_status(result.exit_code.into());
         }
 
         // If requested, report timing.
@@ -728,8 +799,13 @@ impl Execute for ast::CompoundCommand {
                 let mut subshell = shell.clone();
 
                 // Handle errors within the subshell context to prevent fatal errors
-                // from propagating to the parent shell.
-                let result = list.execute(&mut subshell, params).await;
+                // from propagating to the parent shell. A signal sent to the subshell
+                // ends it alone.
+                let signals = subshell.signals().clone();
+                let result =
+                    crate::signals::until_ended(&signals, list.execute(&mut subshell, params))
+                        .await;
+                let result = Box::pin(subshell.finish_subshell(result, params)).await;
                 Ok(shell.end_subshell(result, || Some(params.stderr(shell))))
             }
             Self::ForClause(f) => f.execute(shell, params).await,
@@ -2153,7 +2229,9 @@ mod tests {
         sizes.push((
             "SimpleCommand::execute_in_pipeline",
             size_of_val(&*future),
-            3072,
+            // The shell is in it by value: 16 bytes of it are the signal target and the
+            // parent's job listing.
+            3088,
         ));
         drop(future);
 

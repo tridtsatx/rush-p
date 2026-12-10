@@ -82,8 +82,11 @@ pub(crate) fn init_well_known_vars(
     bashopts_var.set_readonly();
     shell.env_mut().set_global("BASHOPTS", bashopts_var)?;
 
-    // BASHPID
-    let mut bashpid_var = ShellVariable::new(ShellValue::String(sys::process::id().to_string()));
+    // BASHPID: the process ID of the shell, or the pseudo one of an in-process subshell.
+    let mut bashpid_var = ShellVariable::new(ShellValue::Dynamic {
+        getter: |shell| shell.signals().pid().to_string().into(),
+        setter: |_| (),
+    });
     bashpid_var.treat_as_integer();
     shell.env_mut().set_global("BASHPID", bashpid_var)?;
 

@@ -39,6 +39,7 @@ mod prompt;
 mod regex;
 pub mod results;
 mod shell;
+pub mod signals;
 pub mod sourceinfo;
 pub mod sys;
 pub mod tasks;

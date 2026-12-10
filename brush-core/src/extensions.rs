@@ -21,6 +21,8 @@ pub trait ShellExtensions: Clone + Default + Send + Sync + 'static {
     type TaskSpawner: TaskSpawner;
     /// Type of the path mapper implementation.
     type PathMapper: PathMapper;
+    /// Type of the process signaler implementation.
+    type ProcessSignaler: ProcessSignaler;
 }
 
 /// Shell extensions implementation constructed from component types.
@@ -30,17 +32,19 @@ pub struct ShellExtensionsImpl<
     PL: ProcessLauncher = DefaultProcessLauncher,
     TS: TaskSpawner = DefaultTaskSpawner,
     PM: PathMapper = DefaultPathMapper,
+    PS: ProcessSignaler = DefaultProcessSignaler,
 > {
-    _marker: std::marker::PhantomData<(EF, PL, TS, PM)>,
+    _marker: std::marker::PhantomData<(EF, PL, TS, PM, PS)>,
 }
 
-impl<EF: ErrorFormatter, PL: ProcessLauncher, TS: TaskSpawner, PM: PathMapper> ShellExtensions
-    for ShellExtensionsImpl<EF, PL, TS, PM>
+impl<EF: ErrorFormatter, PL: ProcessLauncher, TS: TaskSpawner, PM: PathMapper, PS: ProcessSignaler>
+    ShellExtensions for ShellExtensionsImpl<EF, PL, TS, PM, PS>
 {
     type ErrorFormatter = EF;
     type ProcessLauncher = PL;
     type TaskSpawner = TS;
     type PathMapper = PM;
+    type ProcessSignaler = PS;
 }
 
 /// Default shell extensions implementation.
@@ -124,7 +128,71 @@ pub trait ProcessLauncher: Clone + Default + Send + Sync + 'static {
         let _ = request;
         std::io::ErrorKind::Unsupported.into()
     }
+
+    /// Returns the launcher a background job's shell starts its processes with, so that
+    /// [`Self::stop`] can end them together if a signal ends the job (e.g., `kill $!`).
+    ///
+    /// By default, this one.
+    fn for_background_job(&self) -> Self {
+        self.clone()
+    }
+
+    /// Ends the processes this launcher (one from [`Self::for_background_job`]) started
+    /// that are still running, because `signal` ended their job's shell. The job ends when
+    /// this does. Then, as in bash, the program a lone command (`prog &`) started gets the
+    /// signal (through the [`ProcessSignaler`]); other processes of a job that runs shell
+    /// code are left running, as bash leaves a subshell's children.
+    ///
+    /// By default, nothing is done here.
+    ///
+    /// # Arguments
+    ///
+    /// * `signal` - The signal that ended the job.
+    fn stop(&self, signal: crate::traps::TrapSignal) -> impl Future<Output = ()> + Send {
+        let _ = signal;
+        std::future::ready(())
+    }
 }
+
+/// Trait for sending signals to processes that are neither the shell's own nor its jobs':
+/// `kill PID` for a process the shell knows nothing of.
+///
+/// A host whose platform has no signals provides one that does what it can: for example,
+/// on Windows, ends the process for a signal that would end it, and refuses the others.
+pub trait ProcessSignaler: Clone + Default + Send + Sync + 'static {
+    /// Sends `signal` to process `pid`.
+    ///
+    /// By default, as the platform sends signals, where it has them.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - The process ID.
+    /// * `signal` - The signal to send.
+    fn signal_process(
+        &self,
+        pid: sys::process::ProcessId,
+        signal: crate::traps::TrapSignal,
+    ) -> Result<(), error::Error> {
+        sys::signal::kill_process(pid, signal)
+    }
+
+    /// Checks that process `pid` exists and could be sent a signal (`kill -0`).
+    ///
+    /// By default, as the platform checks, where it has signals.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - The process ID.
+    fn check_process(&self, pid: sys::process::ProcessId) -> Result<(), error::Error> {
+        sys::signal::check_signalable(pid)
+    }
+}
+
+/// Default process signaler implementation: the platform's signals.
+#[derive(Clone, Default)]
+pub struct DefaultProcessSignaler;
+
+impl ProcessSignaler for DefaultProcessSignaler {}
 
 /// Default process launcher implementation: launches native processes, where
 /// the platform can start them. Elsewhere (e.g., on wasm), every launch fails as

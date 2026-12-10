@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     ExecutionControlFlow, ExecutionResult, builtins, env::ShellEnvironment, error, extensions,
-    functions, interfaces, jobs, keywords, openfiles, options::RuntimeOptions, pathcache,
+    functions, interfaces, jobs, keywords, openfiles, options::RuntimeOptions, pathcache, sys,
     wellknownvars,
 };
 
@@ -73,12 +73,23 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     #[cfg_attr(feature = "serde", serde(skip, default = "default_path_mapper"))]
     path_mapper: SE::PathMapper,
 
+    /// Injected process signaler.
+    #[cfg_attr(feature = "serde", serde(skip, default = "default_process_signaler"))]
+    process_signaler: SE::ProcessSignaler,
+
     /// The builtins' state; see [`crate::ExecutionContext::state_mut`].
     #[cfg_attr(feature = "serde", serde(skip, default))]
     builtin_states: builtins::BuiltinStates,
 
     /// Trap handler configuration for the shell.
     traps: crate::traps::TrapHandlerConfig,
+
+    /// Where the signals sent to the shell arrive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip, default = "crate::signals::SignalTarget::for_process")
+    )]
+    signals: Arc<crate::signals::SignalTarget>,
 
     /// Manages files opened and accessible via redirection operators.
     open_files: openfiles::OpenFiles,
@@ -174,14 +185,16 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             process_launcher: self.process_launcher.clone(),
             task_spawner: self.task_spawner.clone(),
             path_mapper: self.path_mapper.clone(),
+            process_signaler: self.process_signaler.clone(),
             builtin_states: self.builtin_states.clone(),
-            traps: self.traps.clone(),
+            traps: self.traps.for_subshell(),
+            signals: crate::signals::SignalTarget::for_subshell(&self.signals),
             open_files: self.open_files.clone(),
             working_dir: self.working_dir.clone(),
             env: self.env.clone(),
             funcs: self.funcs.clone(),
             options: self.options.clone(),
-            jobs: jobs::JobManager::new(),
+            jobs: self.jobs.for_subshell(),
             aliases: self.aliases.clone(),
             last_exit_status: self.last_exit_status,
             last_exit_status_change_count: self.last_exit_status_change_count,
@@ -245,6 +258,7 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
             process_launcher: options.process_launcher,
             task_spawner: options.task_spawner,
             path_mapper: options.path_mapper,
+            process_signaler: options.process_signaler,
             builtin_states: builtins::BuiltinStates::default(),
             open_files: openfiles::OpenFiles::new(),
             options: runtime_options,
@@ -408,6 +422,18 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
         &mut self.process_launcher
     }
 
+    /// Reports how a background job's command started, once: the process ID of the program
+    /// it started, or `None` if it runs something else.
+    pub(crate) fn report_start(&self, pid: Option<sys::process::ProcessId>) {
+        self.signals.report_start(pid);
+    }
+
+    /// Returns what sends signals to processes that are neither the shell's own nor its
+    /// jobs'.
+    pub const fn process_signaler(&self) -> &SE::ProcessSignaler {
+        &self.process_signaler
+    }
+
     /// Returns the mapper from the paths a script names to the host's own.
     pub const fn path_mapper(&self) -> &SE::PathMapper {
         &self.path_mapper
@@ -500,6 +526,12 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
     /// Returns the shell's job manager.
     pub fn jobs(&self) -> &jobs::JobManager {
         &self.jobs
+    }
+
+    /// Returns where the signals sent to the shell arrive: a host passes on those its
+    /// process receives here (e.g., Windows' console Ctrl events).
+    pub fn signals(&self) -> &Arc<crate::signals::SignalTarget> {
+        &self.signals
     }
 
     /// Returns a mutable reference to the shell's job manager.
@@ -658,6 +690,11 @@ fn default_process_launcher<PL: extensions::ProcessLauncher>() -> PL {
 #[cfg(feature = "serde")]
 fn default_path_mapper<PM: extensions::PathMapper>() -> PM {
     PM::default()
+}
+
+#[cfg(feature = "serde")]
+fn default_process_signaler<PS: extensions::ProcessSignaler>() -> PS {
+    PS::default()
 }
 
 #[cfg(feature = "serde")]

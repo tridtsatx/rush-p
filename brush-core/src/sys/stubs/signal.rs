@@ -4,9 +4,11 @@ use crate::{error, sys, traps};
 
 /// A stub enum representing system signals on unsupported platforms.
 #[allow(unnameable_types)]
+#[cfg_attr(windows, allow(dead_code, reason = "Windows has its own signals"))]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Signal {}
 
+#[cfg_attr(windows, allow(dead_code, reason = "Windows has its own signals"))]
 impl Signal {
     /// Returns an iterator over all possible signals.
     pub fn iterator() -> impl Iterator<Item = Self> {
@@ -116,4 +118,16 @@ pub(crate) fn poll_for_stopped_children(
 
 pub(crate) fn poll_for_stopped_child(_pid: sys::process::ProcessId) -> Result<bool, error::Error> {
     Ok(false)
+}
+
+/// What a signal does to a shell that neither traps nor ignores it.
+#[allow(dead_code, reason = "unused where the platform has its own signals")]
+pub(crate) const fn default_action(signal: Signal) -> crate::signals::DefaultAction {
+    match signal {}
+}
+
+/// Whether the signal can be neither trapped nor ignored.
+#[allow(dead_code, reason = "unused where the platform has its own signals")]
+pub(crate) const fn is_uncatchable(signal: Signal) -> bool {
+    match signal {}
 }

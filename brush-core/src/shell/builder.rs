@@ -161,6 +161,9 @@ pub struct CreateOptions<SE: extensions::ShellExtensions = extensions::DefaultSh
     /// Maps the paths a script names to the host's own.
     #[builder(default)]
     pub path_mapper: SE::PathMapper,
+    /// Sends signals to processes that are neither the shell's own nor its jobs'.
+    #[builder(default)]
+    pub process_signaler: SE::ProcessSignaler,
     /// Disallow overwriting regular files via output redirection.
     #[builder(default)]
     pub disallow_overwriting_regular_files_via_output_redirection: bool,
@@ -257,8 +260,10 @@ impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
             process_launcher: SE::ProcessLauncher::default(),
             task_spawner: SE::TaskSpawner::default(),
             path_mapper: SE::PathMapper::default(),
+            process_signaler: SE::ProcessSignaler::default(),
             builtin_states: builtins::BuiltinStates::default(),
             traps: traps::TrapHandlerConfig::default(),
+            signals: crate::signals::SignalTarget::for_process(),
             open_files: openfiles::OpenFiles::default(),
             working_dir: PathBuf::default(),
             env: env::ShellEnvironment::default(),

@@ -237,7 +237,10 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         // Execute the command string.
         let params = self.default_exec_params();
         let source_info = SourceInfo::from("-c");
-        let mut result = self.run_string(command, &source_info, &params).await?;
+        let signals = self.signals.clone();
+        let mut result =
+            crate::signals::until_ended(&signals, self.run_string(command, &source_info, &params))
+                .await?;
 
         self.end_command_string_mode()?;
 
@@ -266,14 +269,14 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         args: I,
     ) -> Result<ExecutionResult, error::Error> {
         let params = self.default_exec_params();
-        let mut result = self
-            .parse_and_execute_script_file(
-                script_path.as_ref(),
-                args,
-                &params,
-                callstack::ScriptCallType::Run,
-            )
-            .await?;
+        let signals = self.signals.clone();
+        let run = self.parse_and_execute_script_file(
+            script_path.as_ref(),
+            args,
+            &params,
+            callstack::ScriptCallType::Run,
+        );
+        let mut result = crate::signals::until_ended(&signals, run).await?;
 
         // Give the shell a chance to run on-exit tasks. An `exit` there sets the shell's
         // status; a failure there doesn't change the script's outcome.

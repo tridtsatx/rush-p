@@ -170,6 +170,10 @@ pub struct TrapHandler {
     pub command: String,
     /// Source information for where the trap handler was defined.
     pub source_info: crate::SourceInfo,
+    /// Set in a subshell for its parent's handler: `trap -p` still shows it, as in bash,
+    /// but it does not run there.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub inherited: bool,
 }
 
 /// Configuration for trap handlers in the shell.
@@ -181,6 +185,19 @@ pub struct TrapHandlerConfig {
 }
 
 impl TrapHandlerConfig {
+    /// The handlers as a subshell has them: its parent's, inherited (see
+    /// [`TrapHandler::inherited`]). Ignored signals (an empty handler) stay ignored.
+    #[must_use]
+    pub fn for_subshell(&self) -> Self {
+        let mut handlers = self.handlers.clone();
+        for handler in handlers.values_mut() {
+            if !handler.command.is_empty() {
+                handler.inherited = true;
+            }
+        }
+        Self { handlers }
+    }
+
     /// Iterates over the registered handlers for trap signals.
     pub fn iter_handlers(&self) -> impl Iterator<Item = (TrapSignal, &TrapHandler)> {
         self.handlers
@@ -220,6 +237,7 @@ impl TrapHandlerConfig {
             TrapHandler {
                 command,
                 source_info,
+                inherited: false,
             },
         );
     }

@@ -301,3 +301,22 @@ fn siginfo_to_wait_status(
 
     Ok(status)
 }
+
+/// What a signal does to a shell that neither traps nor ignores it.
+pub(crate) const fn default_action(signal: Signal) -> crate::signals::DefaultAction {
+    use crate::signals::DefaultAction;
+    match signal {
+        Signal::SIGCHLD | Signal::SIGCONT | Signal::SIGURG | Signal::SIGWINCH => {
+            DefaultAction::Ignore
+        }
+        Signal::SIGSTOP | Signal::SIGTSTP | Signal::SIGTTIN | Signal::SIGTTOU => {
+            DefaultAction::Stop
+        }
+        _ => DefaultAction::Terminate,
+    }
+}
+
+/// Whether the signal can be neither trapped nor ignored.
+pub(crate) const fn is_uncatchable(signal: Signal) -> bool {
+    matches!(signal, Signal::SIGKILL | Signal::SIGSTOP)
+}

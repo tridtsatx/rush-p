@@ -3,12 +3,14 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::Display;
+use std::sync::Arc;
 
 use futures::FutureExt;
 
 use crate::ExecutionResult;
 use crate::error;
 use crate::processes;
+use crate::signals;
 use crate::sys;
 use crate::tasks;
 use crate::trace_categories;
@@ -21,7 +23,25 @@ pub(crate) type JobResult = (Job, Result<ExecutionResult, error::Error>);
 pub struct JobManager {
     /// The jobs that are currently managed by the shell.
     pub jobs: Vec<Job>,
+
+    /// In a subshell, its parent's jobs as they were when it started: `jobs` lists them, as
+    /// bash's does in `$(jobs -p)` or `jobs | wc -l`, though the subshell can't wait for them.
+    pub parent_jobs: Arc<Vec<JobListing>>,
 }
+
+/// A job as `jobs` lists it, without the job itself.
+#[derive(Clone, Debug)]
+pub struct JobListing {
+    /// The line `jobs` prints.
+    pub line: String,
+    /// The line `jobs -l` prints.
+    pub long_line: String,
+    /// The job's process ID, if known.
+    pub pid: Option<sys::process::ProcessId>,
+}
+
+/// Jobs kept before finished ones that nobody waited for are let go.
+const MAX_JOBS: usize = 1024;
 
 /// Represents a task that is part of a job.
 pub enum JobTask {
@@ -83,7 +103,7 @@ impl JobManager {
     }
 
     /// Adds a job to the job manager and marks it as the current job;
-    /// returns an immutable reference to the job.
+    /// returns a reference to the job.
     ///
     /// # Arguments
     ///
@@ -92,7 +112,18 @@ impl JobManager {
         clippy::missing_panics_doc,
         reason = "push() guarantees the vector length is >= 1"
     )]
-    pub fn add_as_current(&mut self, mut job: Job) -> &Job {
+    pub fn add_as_current(&mut self, mut job: Job) -> &mut Job {
+        // A script that starts jobs and never waits for them keeps a bounded table: as
+        // bash forgets old statuses, the finished jobs go once there are too many.
+        if self.jobs.len() >= MAX_JOBS {
+            let _ = self.poll();
+        }
+
+        for j in &mut self.jobs {
+            if matches!(j.annotation, JobAnnotation::Previous) {
+                j.annotation = JobAnnotation::None;
+            }
+        }
         for j in &mut self.jobs {
             if matches!(j.annotation, JobAnnotation::Current) {
                 j.annotation = JobAnnotation::Previous;
@@ -100,13 +131,66 @@ impl JobManager {
             }
         }
 
-        let id = self.jobs.len() + 1;
+        // Numbers start over once the table is empty, as in bash; never reused while taken.
+        let id = self.jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
         job.id = id;
         job.annotation = JobAnnotation::Current;
         self.jobs.push(job);
 
         #[allow(clippy::unwrap_used, reason = "we just pushed an element")]
-        self.jobs.last().unwrap()
+        self.jobs.last_mut().unwrap()
+    }
+
+    /// The jobs as a subshell of this shell lists them (see [`Self::parent_jobs`]).
+    #[must_use]
+    pub fn for_subshell(&self) -> Self {
+        let parent_jobs = if self.jobs.is_empty() {
+            self.parent_jobs.clone()
+        } else {
+            Arc::new(self.jobs.iter().map(Job::listing).collect())
+        };
+        Self {
+            jobs: Vec::new(),
+            parent_jobs,
+        }
+    }
+
+    /// Returns the job with the given process ID (`$!` of the job), if any.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - The process ID.
+    pub fn job_by_pid(&mut self, pid: sys::process::ProcessId) -> Option<&mut Job> {
+        self.jobs
+            .iter_mut()
+            .find(|j| j.representative_pid() == Some(pid))
+    }
+
+    /// Removes the job with the given ID from the table, without ending it; the most recent
+    /// jobs left become the current and previous ones.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The job's ID.
+    pub fn remove(&mut self, id: usize) -> Option<Job> {
+        let index = self.jobs.iter().position(|j| j.id == id)?;
+        let job = self.jobs.remove(index);
+        self.reannotate();
+        Some(job)
+    }
+
+    /// Makes the most recent job the current one and the one before it the previous one.
+    fn reannotate(&mut self) {
+        let count = self.jobs.len();
+        for (index, job) in self.jobs.iter_mut().enumerate() {
+            job.annotation = if index + 1 == count {
+                JobAnnotation::Current
+            } else if index + 2 == count {
+                JobAnnotation::Previous
+            } else {
+                JobAnnotation::None
+            };
+        }
     }
 
     /// Returns the current job, if there is one.
@@ -170,6 +254,34 @@ impl JobManager {
         Ok(self.sweep_completed_jobs())
     }
 
+    /// Waits for the first of the jobs with the given IDs to finish (`wait -n`); returns its
+    /// ID and result, leaving it in the table. `None` if none of them is in the table.
+    ///
+    /// # Arguments
+    ///
+    /// * `ids` - The jobs' IDs.
+    pub async fn wait_any(
+        &mut self,
+        ids: &[usize],
+    ) -> Option<(usize, Result<ExecutionResult, error::Error>)> {
+        let waits: Vec<_> = self
+            .jobs
+            .iter_mut()
+            .filter(|job| ids.contains(&job.id))
+            .map(|job| {
+                Box::pin(async move {
+                    let id = job.id;
+                    (id, job.wait().await)
+                })
+            })
+            .collect();
+        if waits.is_empty() {
+            return None;
+        }
+        let (first, _, _) = futures::future::select_all(waits).await;
+        Some(first)
+    }
+
     /// Polls all managed jobs for completion.
     pub fn poll(&mut self) -> Result<Vec<JobResult>, error::Error> {
         let mut results = Vec::with_capacity(self.jobs.len());
@@ -188,6 +300,9 @@ impl JobManager {
             }
         }
 
+        if !results.is_empty() {
+            self.reannotate();
+        }
         Ok(results)
     }
 
@@ -203,6 +318,9 @@ impl JobManager {
             }
         }
 
+        if !completed_jobs.is_empty() {
+            self.reannotate();
+        }
         completed_jobs
     }
 }
@@ -268,15 +386,18 @@ pub struct Job {
 
     /// The current operational state of the job.
     pub state: JobState,
+
+    /// The job's process ID, when the shell gave it one: a background job's (`$!`).
+    pid: Option<sys::process::ProcessId>,
+
+    /// The shell a background job runs in, which `kill` signals.
+    shell: Option<Arc<signals::SignalTarget>>,
 }
 
 impl Display for Job {
+    /// As `jobs` lists it: `[1]+  Running                    sleep 9 &`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "[{}]{:3}{}\t{}",
-            self.id, self.annotation, self.state, self.command_line
-        )
+        self.fmt_listing(f, None, None)
     }
 }
 
@@ -298,6 +419,79 @@ impl Job {
             annotation: JobAnnotation::None,
             command_line,
             state,
+            pid: None,
+            shell: None,
+        }
+    }
+
+    /// Makes this the job of a background shell: it has that shell's process ID, until
+    /// [`Self::set_pid`] gives it its program's, and `kill` signals that shell.
+    #[must_use]
+    pub(crate) fn in_shell(mut self, shell: Arc<signals::SignalTarget>) -> Self {
+        self.pid = Some(shell.pid());
+        self.shell = Some(shell);
+        self
+    }
+
+    /// Gives the job the process ID of the program its shell started.
+    pub(crate) const fn set_pid(&mut self, pid: sys::process::ProcessId) {
+        self.pid = Some(pid);
+    }
+
+    /// Lists the job as `jobs` does, with `pid` (`jobs -l`) or without, and with `state`
+    /// in place of the job's own (a finished job's outcome).
+    fn fmt_listing(
+        &self,
+        f: &mut impl std::fmt::Write,
+        pid: Option<sys::process::ProcessId>,
+        state: Option<&str>,
+    ) -> std::fmt::Result {
+        let mark = match self.annotation {
+            JobAnnotation::Current => '+',
+            JobAnnotation::Previous => '-',
+            JobAnnotation::None => ' ',
+        };
+        let running = state.is_none() && matches!(self.state, JobState::Running);
+        let state = state.map_or_else(|| self.state.to_string(), str::to_owned);
+        let ampersand = if running && self.shell.is_some() {
+            " &"
+        } else {
+            ""
+        };
+        match pid {
+            Some(pid) => write!(f, "[{}]{mark} {pid} ", self.id)?,
+            None => write!(f, "[{}]{mark}  ", self.id)?,
+        }
+        write!(f, "{state:<27}{}{ampersand}", self.command_line)
+    }
+
+    /// Lists the job as `jobs -l` does, with its process ID.
+    pub fn to_long_string(&self) -> String {
+        let mut line = String::new();
+        let _ = self.fmt_listing(&mut line, self.representative_pid().or(Some(0)), None);
+        line
+    }
+
+    /// Lists the job as `jobs` does, with `state` in place of its own: a finished job's
+    /// outcome (`Done`, `Exit 3`, `Terminated`).
+    ///
+    /// # Arguments
+    ///
+    /// * `state` - The state to show.
+    /// * `long` - Whether to show the process ID too (`jobs -l`).
+    pub fn to_string_with_state(&self, state: &str, long: bool) -> String {
+        let pid = long.then(|| self.representative_pid().unwrap_or(0));
+        let mut line = String::new();
+        let _ = self.fmt_listing(&mut line, pid, Some(state));
+        line
+    }
+
+    /// The job as a subshell's `jobs` lists it.
+    fn listing(&self) -> JobListing {
+        JobListing {
+            line: self.to_string(),
+            long_line: self.to_long_string(),
+            pid: self.representative_pid(),
         }
     }
 
@@ -430,6 +624,12 @@ impl Job {
 
     /// Checks whether the job can be signaled.
     pub fn check_signalable(&self) -> Result<(), error::Error> {
+        // Until it is waited for, a background job is there to signal, as a process is
+        // until it is reaped.
+        if self.shell.is_some() {
+            return Ok(());
+        }
+
         if let Some(pgid) = self.own_process_group() {
             sys::signal::check_process_group_signalable(pgid)
         } else if let Some(pid) = self.representative_pid() {
@@ -446,6 +646,14 @@ impl Job {
     ///
     /// * `signal` - The signal to send to the job.
     pub fn kill(&mut self, signal: traps::TrapSignal) -> Result<(), error::Error> {
+        // A background job's shell takes the signal, and its processes go with it.
+        if let Some(shell) = &self.shell {
+            let traps::TrapSignal::Signal(signal) = signal else {
+                return Err(error::ErrorKind::InvalidSignal(signal.to_string()).into());
+            };
+            return shell.send(signal);
+        }
+
         if let Some(pgid) = self.own_process_group() {
             sys::signal::kill_process_group(pgid, signal)?;
         } else if let Some(pid) = self.representative_pid() {
@@ -465,6 +673,9 @@ impl Job {
 
     /// Tries to retrieve a "representative" pid for the job.
     pub fn representative_pid(&self) -> Option<sys::process::ProcessId> {
+        if self.pid.is_some() {
+            return self.pid;
+        }
         for task in &self.tasks {
             match task {
                 JobTask::External(p) => {
