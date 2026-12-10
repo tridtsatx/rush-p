@@ -26,15 +26,37 @@ cases:
     pty: true
     args: ["-i", "-c", "shopt -o | sort | grep -v monitor"]
 
+  - name: "extglob set by an earlier line of a -c string"
+    args:
+      - "-c"
+      - |
+        shopt -s extglob
+        case ab in @(ab|c)) echo matched;; esac
+        x=abc; echo ${x/@(b|c)/Z}
+        [[ ab == @(x|ab) ]] && echo test-matched
+
+  - name: "extglob set by an earlier line of a script"
+    test_files:
+      - path: "script.sh"
+        contents: |
+          shopt -s extglob
+          f() { case $1 in +(a)) echo "$1: a's";; *) echo "$1: other";; esac; }
+          f aaa; f b
+    args: ["script.sh"]
+
+  - name: "extglob off: patterns are plain, [[ ]] still extended"
+    stdin: |
+      shopt -u extglob
+      x=abc; echo ${x/@(b|c)/Z}
+      [[ ab == @(x|ab) ]] && echo test-matched
+
   - name: "extglob defaults"
-    known_failure: true # TODO(patterns): we force this setting on in our shell
     stdin: |
       shopt extglob
 
   - name: "extglob interactive defaults"
     pty: true
     args: ["-i", "-c", "shopt extglob"]
-    known_failure: true
 
   - name: "shopt -o interactive monitor default"
     ignore_whitespace: true # Spacing changes across versions

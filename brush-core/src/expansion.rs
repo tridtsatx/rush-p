@@ -332,9 +332,18 @@ impl Expansion {
         }
     }
 
-    /// Returns the length that `${#x}` reports.
-    fn polymorphic_len(&self) -> usize {
-        self.len_in(self.kind.counts_chars())
+    /// Returns the length that `${#x}` reports: a string's is in characters in a UTF-8
+    /// locale, else in bytes.
+    fn polymorphic_len(&self, utf8_locale: bool) -> usize {
+        if self.kind.counts_chars() && !utf8_locale {
+            self.fields
+                .iter()
+                .flat_map(|field| &field.0)
+                .map(|piece| piece.as_str().len())
+                .sum()
+        } else {
+            self.len_in(self.kind.counts_chars())
+        }
     }
 
     /// Returns the length that `${x:offset:length}` addresses.
@@ -542,8 +551,9 @@ impl ExpansionPiece {
         }
     }
 
-    const fn len(&self) -> usize {
-        self.as_str().len()
+    /// Returns the length in characters, the unit a substring expansion addresses.
+    fn len(&self) -> usize {
+        self.as_str().chars().count()
     }
 
     fn make_unsplittable(self) -> Self {
@@ -908,7 +918,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
             let pattern = self
                 .basic_expand_pattern(word, context.own_word())
                 .await?
-                .set_extended_globbing(self.parser_options.enable_extended_globbing);
+                .set_extended_globbing(self.shell.options().extended_globbing);
 
             Ok(Some(pattern))
         } else {
@@ -1178,11 +1188,15 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
 
     fn expand_pathnames_in_field(&self, field: WordField) -> Result<Vec<String>, error::Error> {
         let pattern = patterns::Pattern::from(field.clone())
-            .set_extended_globbing(self.parser_options.enable_extended_globbing)
+            .set_extended_globbing(self.shell.options().extended_globbing)
             .set_case_insensitive(self.shell.options().case_insensitive_pathname_expansion);
 
+        // Like bash, a non-empty GLOBIGNORE also lets patterns match dot files (as dotglob).
+        let globignore = self.shell.env_str("GLOBIGNORE").filter(|v| !v.is_empty());
+
         let options = patterns::FilenameExpansionOptions {
-            require_dot_in_pattern_to_match_dot_files: !self.shell.options().glob_matches_dotfiles,
+            require_dot_in_pattern_to_match_dot_files: !self.shell.options().glob_matches_dotfiles
+                && globignore.is_none(),
             enable_star_star_glob: self.shell.options().enable_star_star_glob,
         };
 
@@ -1196,14 +1210,23 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
             )
             .unwrap_or_default();
 
-        if expansion.is_unmatched_glob()
+        let unmatched_glob = expansion.is_unmatched_glob();
+        let mut paths = expansion.into_paths();
+        let mut ignored_every_match = false;
+        if let Some(globignore) = &globignore
+            && pattern.has_glob_characters()
+        {
+            paths.retain(|path| !self.is_globignored(path, globignore));
+            ignored_every_match = paths.is_empty();
+        }
+
+        if (unmatched_glob || ignored_every_match)
             && self.shell.options().fail_expansion_on_globs_without_match
         {
             let field_str = String::from(field);
             return Err(error::ErrorKind::NoMatch(field_str).into());
         }
 
-        let paths = expansion.into_paths();
         if paths.is_empty() {
             if self.shell.options().expand_non_matching_patterns_to_null {
                 Ok(vec![])
@@ -1213,6 +1236,43 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
         } else {
             Ok(paths)
         }
+    }
+
+    /// Whether the shell's locale is UTF-8: the first of LC_ALL, LC_CTYPE and LANG that's set
+    /// names a UTF-8 codeset.
+    fn utf8_locale(&self) -> bool {
+        ["LC_ALL", "LC_CTYPE", "LANG"]
+            .into_iter()
+            .find_map(|name| self.shell.env_str(name).filter(|value| !value.is_empty()))
+            .is_some_and(|locale| {
+                let locale = locale.to_ascii_lowercase();
+                locale.contains("utf-8") || locale.contains("utf8")
+            })
+    }
+
+    /// Whether GLOBIGNORE removes `path` from a pathname expansion: `.` and `..` always go,
+    /// and so does a path matching one of the colon-separated patterns. As in pathname
+    /// expansion, a pattern's `*` doesn't match a `/`.
+    fn is_globignored(&self, path: &str, globignore: &str) -> bool {
+        if matches!(path.rsplit('/').next(), Some("." | "..")) {
+            return true;
+        }
+
+        globignore
+            .split(':')
+            .filter(|p| !p.is_empty())
+            .any(|pattern| {
+                pattern.split('/').count() == path.split('/').count()
+                    && pattern
+                        .split('/')
+                        .zip(path.split('/'))
+                        .all(|(pattern, component)| {
+                            patterns::Pattern::from(pattern)
+                                .set_extended_globbing(self.shell.options().extended_globbing)
+                                .exactly_matches(component)
+                                .unwrap_or(false)
+                        })
+            })
     }
 
     #[allow(clippy::double_must_use)]
@@ -1585,7 +1645,9 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
                 } else {
                     self.expand_parameter(&parameter, indirect, context).await?
                 };
-                Ok(Expansion::from(expansion.polymorphic_len().to_string()))
+                Ok(Expansion::from(
+                    expansion.polymorphic_len(self.utf8_locale()).to_string(),
+                ))
             }
             brush_parser::word::ParameterExpr::RemoveSmallestSuffixPattern {
                 parameter,
@@ -1924,7 +1986,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
                 let expanded_pattern = self
                     .basic_expand_pattern(pattern.as_str(), pattern_context)
                     .await?
-                    .set_extended_globbing(self.parser_options.enable_extended_globbing)
+                    .set_extended_globbing(self.shell.options().extended_globbing)
                     .set_case_insensitive(self.shell.options().case_insensitive_conditionals);
 
                 // If no replacement was provided, then we replace with an empty string.
@@ -2007,6 +2069,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
         value: T,
         context: WordContext,
     ) -> Result<(), error::Error> {
+        let parameter = &*self.resolve_nameref_parameter(parameter);
         let (variable_name, index) = match parameter {
             brush_parser::word::Parameter::Named(name) => (name, None),
             brush_parser::word::Parameter::NamedWithIndex { name, index } => {
@@ -2065,6 +2128,10 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
     ) -> Result<(Option<String>, Option<String>, Option<ShellVariable>), error::Error> {
         if !indirect {
             Ok(self.try_resolve_parameter_to_variable_without_indirect(parameter))
+        } else if let Some(target) = self.nameref_target_name(parameter) {
+            let inner_parameter =
+                brush_parser::word::parse_parameter(target.as_str(), &self.parser_options)?;
+            Ok(self.try_resolve_parameter_to_variable_without_indirect(&inner_parameter))
         } else {
             let expansion = self.expand_parameter(parameter, false, context).await?;
             let parameter_str: String = self.fields_to_string(expansion);
@@ -2078,7 +2145,8 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
         &self,
         parameter: &brush_parser::word::Parameter,
     ) -> (Option<String>, Option<String>, Option<ShellVariable>) {
-        let (name, index) = match parameter {
+        let parameter = self.resolve_nameref_parameter(parameter);
+        let (name, index) = match parameter.as_ref() {
             brush_parser::word::Parameter::Positional(_)
             | brush_parser::word::Parameter::Special(_) => (None, None),
             brush_parser::word::Parameter::Named(name) => (Some(name.to_owned()), Some("0".into())),
@@ -2139,6 +2207,11 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
         allow_unset_vars: bool,
         context: WordContext,
     ) -> Result<Expansion, error::Error> {
+        // Like bash, `${!ref}` on a name reference gives the name it refers to.
+        if indirect && let Some(target) = self.nameref_target_name(parameter) {
+            return Ok(Expansion::from(target));
+        }
+
         let expansion = self
             .expand_parameter_without_indirect(parameter, allow_unset_vars, context)
             .await?;
@@ -2154,12 +2227,64 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
         }
     }
 
+    /// Returns the name a name reference (`ref` in `${!ref}`) refers to, following a chain.
+    fn nameref_target_name(&self, parameter: &brush_parser::word::Parameter) -> Option<String> {
+        match parameter {
+            brush_parser::word::Parameter::Named(name) => {
+                match self.shell.env().resolve_nameref(name) {
+                    Cow::Owned(target) => Some(target),
+                    Cow::Borrowed(_) => None,
+                }
+            }
+            brush_parser::word::Parameter::Positional(_)
+            | brush_parser::word::Parameter::Special(_)
+            | brush_parser::word::Parameter::NamedWithIndex { .. }
+            | brush_parser::word::Parameter::NamedWithAllIndices { .. } => None,
+        }
+    }
+
+    /// Replaces a name reference in `parameter` with what it refers to: with
+    /// `declare -n r='a[1]'`, `$r` is `${a[1]}`, and with `declare -n r=a`, `${r[@]}` is
+    /// `${a[@]}`.
+    fn resolve_nameref_parameter<'p>(
+        &self,
+        parameter: &'p brush_parser::word::Parameter,
+    ) -> Cow<'p, brush_parser::word::Parameter> {
+        use brush_parser::word::Parameter;
+
+        let (Parameter::Named(name)
+        | Parameter::NamedWithIndex { name, .. }
+        | Parameter::NamedWithAllIndices { name, .. }) = parameter
+        else {
+            return Cow::Borrowed(parameter);
+        };
+        let Cow::Owned(target) = self.shell.env().resolve_nameref(name) else {
+            return Cow::Borrowed(parameter);
+        };
+
+        Cow::Owned(match parameter {
+            Parameter::NamedWithIndex { index, .. } => Parameter::NamedWithIndex {
+                name: target,
+                index: index.clone(),
+            },
+            Parameter::NamedWithAllIndices { concatenate, .. } => Parameter::NamedWithAllIndices {
+                name: target,
+                concatenate: *concatenate,
+            },
+            Parameter::Named(_) | Parameter::Positional(_) | Parameter::Special(_) => {
+                brush_parser::word::parse_parameter(&target, &self.parser_options)
+                    .unwrap_or(Parameter::Named(target))
+            }
+        })
+    }
+
     async fn expand_parameter_without_indirect(
         &mut self,
         parameter: &brush_parser::word::Parameter,
         allow_unset_vars: bool,
         context: WordContext,
     ) -> Result<Expansion, error::Error> {
+        let parameter = &*self.resolve_nameref_parameter(parameter);
         match parameter {
             brush_parser::word::Parameter::Positional(p) => {
                 if *p == 0 {

@@ -834,15 +834,18 @@ cases:
       echo "\${var:\$offset:\${length}}: ${var:$offset:${length}}"
 
   - name: "String length counts characters, not bytes"
-    # brush counts UTF-8 bytes. Under the suite's default LC_ALL=C bash agrees, so
-    # the oracle needs a UTF-8 locale for the difference to show at all.
-    known_failure: true
+    # In a UTF-8 locale; the suite's default LC_ALL=C counts bytes (the next case).
     env:
       LC_ALL: "C.UTF-8"
     stdin: |
       var="héllo"
       echo "${#var}"
       var="테스트"
+      echo "${#var}"
+
+  - name: "String length counts bytes in the C locale"
+    stdin: |
+      var="héllo"
       echo "${#var}"
 
   - name: "Extglob-like text in parameter expansion default"

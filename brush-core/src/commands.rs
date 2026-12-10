@@ -817,6 +817,13 @@ pub(crate) async fn invoke_shell_function(
     // may still change the shell's persistent open files via builtins (e.g. `exec`).
     let result = body.execute(&mut shell, &context.params).await;
 
+    // Like bash, the RETURN trap runs as the function returns, still inside it. Boxed: a rare
+    // path, kept out of every function call's future.
+    if shell.traps().handles(traps::TrapSignal::Return) {
+        let _ =
+            Box::pin(shell.invoke_trap_handler(traps::TrapSignal::Return, &context.params)).await?;
+    }
+
     // Leave the function: pop its frame and its local variables.
     drop(shell);
 

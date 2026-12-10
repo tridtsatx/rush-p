@@ -164,6 +164,15 @@ impl Pattern {
         self.pieces.iter().all(|p| p.as_str().is_empty())
     }
 
+    /// Returns whether the pattern has unquoted glob characters, so that pathname expansion
+    /// matches it against files rather than taking it as it is.
+    pub(crate) fn has_glob_characters(&self) -> bool {
+        self.pieces.iter().any(|piece| {
+            matches!(piece, PatternPiece::Pattern(_))
+                && requires_expansion(piece.as_str(), self.enable_extended_globbing)
+        })
+    }
+
     /// Placeholder function that always returns true.
     pub(crate) const fn accept_all_expand_filter(_path: &Path) -> bool {
         true
@@ -195,10 +204,7 @@ impl Pattern {
 
         // Similarly, if we're *confident* the pattern doesn't require expansion, then we
         // know there's a single expansion (before filtering).
-        } else if !self.pieces.iter().any(|piece| {
-            matches!(piece, PatternPiece::Pattern(_))
-                && requires_expansion(piece.as_str(), self.enable_extended_globbing)
-        }) {
+        } else if !self.has_glob_characters() {
             let concatenated: String = self.pieces.iter().map(|piece| piece.as_str()).collect();
 
             if let Some(filter) = path_filter

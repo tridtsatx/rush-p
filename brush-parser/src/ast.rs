@@ -427,6 +427,8 @@ pub enum CompoundCommand {
     Subshell(SubshellCommand),
     /// A for clause, which loops over a set of values.
     ForClause(ForClauseCommand),
+    /// A select clause, which loops over the choices a user makes from a menu of values.
+    SelectClause(ForClauseCommand),
     /// A case clause, which selects a command based on a value and a set of
     /// pattern-based filters.
     CaseClause(CaseClauseCommand),
@@ -451,7 +453,7 @@ impl SourceLocation for CompoundCommand {
             Self::ArithmeticForClause(a) => a.location(),
             Self::BraceGroup(b) => b.location(),
             Self::Subshell(s) => s.location(),
-            Self::ForClause(f) => f.location(),
+            Self::ForClause(f) | Self::SelectClause(f) => f.location(),
             Self::CaseClause(c) => c.location(),
             Self::IfClause(i) => i.location(),
             Self::WhileClause(w) => w.location(),
@@ -473,7 +475,10 @@ impl Display for CompoundCommand {
                 write!(f, "{brace_group_command}")
             }
             Self::Subshell(subshell_command) => write!(f, "{subshell_command}"),
-            Self::ForClause(for_clause_command) => write!(f, "{for_clause_command}"),
+            Self::ForClause(for_clause_command) => write!(f, "for {for_clause_command}"),
+            Self::SelectClause(select_clause_command) => {
+                write!(f, "select {select_clause_command}")
+            }
             Self::CaseClause(case_clause_command) => {
                 write!(f, "{case_clause_command}")
             }
@@ -552,7 +557,7 @@ impl Display for SubshellCommand {
     }
 }
 
-/// A for clause, which loops over a set of values.
+/// A for clause, which loops over a set of values; a select clause has the same parts.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[cfg_attr(
@@ -580,7 +585,7 @@ impl SourceLocation for ForClauseCommand {
 
 impl Display for ForClauseCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "for {} in ", self.variable_name)?;
+        write!(f, "{} in ", self.variable_name)?;
 
         if let Some(values) = &self.values {
             for (i, value) in values.iter().enumerate() {

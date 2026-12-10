@@ -248,6 +248,9 @@ struct CrossTokenParseState {
     queued_tokens: Vec<TokenizeResult>,
     /// State of the expansion frame being tokenized; see [`ExpansionFrame`].
     frame: ExpansionFrame,
+    /// Whether the tokens are inside `[[ ... ]]`, where bash reads extglob patterns whether
+    /// or not extglob is on.
+    in_extended_test: bool,
 }
 
 /// An expansion delimited by brackets, whose contents are tokenized recursively (as a
@@ -873,6 +876,7 @@ impl<'a, R: ?Sized + std::io::BufRead> Tokenizer<'a, R> {
                 },
                 queued_tokens: vec![],
                 frame: ExpansionFrame::default(),
+                in_extended_test: false,
             },
         }
     }
@@ -1274,7 +1278,9 @@ impl<'a, R: ?Sized + std::io::BufRead> Tokenizer<'a, R> {
             // First satisfy token results from our queue. Once we exhaust the queue then
             // we'll look at the input stream.
             if !self.cross_state.queued_tokens.is_empty() {
-                return Ok(self.cross_state.queued_tokens.remove(0));
+                let result = self.cross_state.queued_tokens.remove(0);
+                self.note_extended_test_bounds(&result);
+                return Ok(result);
             }
 
             // As bash does as it reads input, drop any line continuations before looking at the
@@ -1533,7 +1539,7 @@ impl<'a, R: ?Sized + std::io::BufRead> Tokenizer<'a, R> {
             // unquoted start of an extglob pattern, *and* if the current character
             // is an open parenthesis, then this begins an extglob pattern.
             else if c == '('
-                && self.options.enable_extended_globbing
+                && (self.options.enable_extended_globbing || self.cross_state.in_extended_test)
                 && !in_parameter_expansion
                 && state.unquoted()
                 && !state.in_operator()
@@ -1697,8 +1703,20 @@ impl<'a, R: ?Sized + std::io::BufRead> Tokenizer<'a, R> {
         }
 
         let result = result.unwrap();
+        self.note_extended_test_bounds(&result);
 
         Ok(result)
+    }
+
+    /// Tracks whether the tokens are inside `[[ ... ]]`, by its bracket words.
+    fn note_extended_test_bounds(&mut self, result: &TokenizeResult) {
+        match &result.token {
+            Some(Token::Word(word, _)) if word == "[[" => self.cross_state.in_extended_test = true,
+            Some(Token::Word(word, _)) if word == "]]" => {
+                self.cross_state.in_extended_test = false;
+            }
+            Some(Token::Word(..) | Token::Operator(..)) | None => (),
+        }
     }
 
     fn remove_here_end_tag(

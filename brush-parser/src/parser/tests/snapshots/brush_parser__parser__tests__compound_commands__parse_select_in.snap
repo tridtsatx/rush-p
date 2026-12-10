@@ -1,0 +1,56 @@
+---
+source: brush-parser/src/parser/tests/compound_commands.rs
+expression: "ParseResult { input, result: &result }"
+---
+ParseResult(
+  input: "select x in a b; do echo $x; done",
+  result: Program(
+    complete_commands: [
+      CompoundList([
+        CompoundListItem(AndOrList(
+          first: Pipeline(
+            seq: [
+              Compound(SelectClause(ForClauseCommand(
+                variable_name: "x",
+                values: Some([
+                  Word(
+                    value: "a",
+                    loc: "[location]",
+                  ),
+                  Word(
+                    value: "b",
+                    loc: "[location]",
+                  ),
+                ]),
+                body: DoGroupCommand(
+                  list: CompoundList([
+                    CompoundListItem(AndOrList(
+                      first: Pipeline(
+                        seq: [
+                          Simple(SimpleCommand(
+                            word_or_name: Some(Word(
+                              value: "echo",
+                              loc: "[location]",
+                            )),
+                            suffix: Some(CommandSuffix([
+                              Word(Word(
+                                value: "$x",
+                                loc: "[location]",
+                              )),
+                            ])),
+                          )),
+                        ],
+                      ),
+                    ), Sequence),
+                  ]),
+                  loc: "[location]",
+                ),
+                loc: "[location]",
+              )), None),
+            ],
+          ),
+        ), Sequence),
+      ]),
+    ],
+  ),
+)

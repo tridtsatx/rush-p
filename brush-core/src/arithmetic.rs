@@ -177,6 +177,17 @@ fn get_var_value<'a>(
     shell: &'a Shell<impl extensions::ShellExtensions>,
     name: &str,
 ) -> Result<Cow<'a, str>, EvalError> {
+    // A name reference to an array element (`declare -n r='a[1]'`) reads that element.
+    let resolved = shell.env().resolve_nameref(name);
+    if let Some((array, index)) = env::split_element_name(&resolved) {
+        let element = shell
+            .env_var(array)
+            .and_then(|var| var.value().get_at(index, shell).ok().flatten());
+        if let Some(element) = element {
+            return Ok(element.into_owned().into());
+        }
+    }
+
     let value = shell.env_var(name).map(|var| var.resolve_value(shell));
 
     if let Some(value) = value

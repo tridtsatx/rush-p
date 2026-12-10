@@ -294,10 +294,60 @@ impl DeclareCommand {
         }
 
         // Figure out where we should look.
-        let lookup = if create_var_local {
+        let mut lookup = if create_var_local {
             EnvironmentLookup::OnlyInCurrent(EnvironmentScope::Local)
         } else {
             EnvironmentLookup::Anywhere
+        };
+
+        // `-n` declares a name reference itself, whose value has to name a variable. Without
+        // it, a declaration through a nameref applies to what the nameref refers to.
+        let (name, assigned_index, initial_value) = match change(&self.make_nameref) {
+            Some(true) => {
+                if let Some(ShellValueLiteral::Scalar(target)) = &initial_value
+                    && !valid_nameref_target(target)
+                {
+                    writeln!(
+                        context.stderr(),
+                        "{}: `{target}': invalid variable name for name reference",
+                        context.command_name
+                    )?;
+                    return Ok(false);
+                }
+                (name, assigned_index, initial_value)
+            }
+            Some(false) => (name, assigned_index, initial_value),
+            None => {
+                let is_nameref = context
+                    .shell
+                    .env()
+                    .get_using_policy(name.as_str(), lookup)
+                    .is_some_and(ShellVariable::is_treated_as_nameref);
+                if is_nameref {
+                    lookup = EnvironmentLookup::Anywhere;
+                    let target = context.shell.env().resolve_nameref(&name).into_owned();
+                    match env::split_element_name(&target) {
+                        // Like bash, without a value the attributes go to the whole array,
+                        // except that `readonly` refuses an element.
+                        Some(_)
+                            if matches!(verb, DeclareVerb::Readonly) && initial_value.is_none() =>
+                        {
+                            writeln!(
+                                context.stderr(),
+                                "{}: `{target}': not a valid identifier",
+                                context.command_name
+                            )?;
+                            return Ok(false);
+                        }
+                        Some((array, _)) if initial_value.is_none() => {
+                            (array.to_owned(), assigned_index, initial_value)
+                        }
+                        _ => through_nameref(target, assigned_index, initial_value),
+                    }
+                } else {
+                    (name, assigned_index, initial_value)
+                }
+            }
         };
 
         // `local -I x[=v]` / `declare -I` (bash 5.0+): the new local inherits
@@ -712,5 +762,36 @@ impl DeclareCommand {
         }
 
         Ok(())
+    }
+}
+
+/// Whether `target` can be the value of a name reference: a variable name, or an array element
+/// (`a[1]`).
+fn valid_nameref_target(target: &str) -> bool {
+    env::valid_variable_name(env::split_element_name(target).map_or(target, |(array, _)| array))
+}
+
+/// Retargets a declaration at the variable a name reference refers to; for an array element
+/// (`a[1]`), its value goes to that element.
+fn through_nameref(
+    target: String,
+    assigned_index: Option<String>,
+    initial_value: Option<ShellValueLiteral>,
+) -> (String, Option<String>, Option<ShellValueLiteral>) {
+    match env::split_element_name(&target) {
+        Some((array, index)) => {
+            let initial_value = initial_value.map(|value| {
+                if let ShellValueLiteral::Scalar(value) = value {
+                    ShellValueLiteral::Array(ArrayLiteral::new(vec![(
+                        Some(index.to_owned()),
+                        value,
+                    )]))
+                } else {
+                    value
+                }
+            });
+            (array.to_owned(), Some(index.to_owned()), initial_value)
+        }
+        None => (target, assigned_index, initial_value),
     }
 }

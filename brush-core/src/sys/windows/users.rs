@@ -24,10 +24,15 @@ static IS_ELEVATED: LazyLock<bool> = LazyLock::new(|| {
     })
 });
 
-pub(crate) fn get_user_home_dir(_username: &str) -> Option<PathBuf> {
-    // std::env::home_dir() doesn't support getting home dir for arbitrary users
-    // For now, we only support getting the current user's home dir
-    None
+pub(crate) fn get_user_home_dir(username: &str) -> Option<PathBuf> {
+    // Only the current user's profile directory is known; any other `~user` stays as it is,
+    // as bash leaves an unknown user's. Windows user names don't depend on case.
+    let current = whoami::username().ok()?;
+    if current.to_lowercase() == username.to_lowercase() {
+        std::env::home_dir()
+    } else {
+        None
+    }
 }
 
 pub(crate) fn get_current_user_home_dir() -> Option<PathBuf> {

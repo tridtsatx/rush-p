@@ -361,7 +361,6 @@ cases:
       echo link/**/*.txt
 
   - name: "GLOBIGNORE filters glob results"
-    known_failure: true
     test_files:
       - path: "a.txt"
       - path: "b.txt"
@@ -371,7 +370,6 @@ cases:
       echo *.txt
 
   - name: "GLOBIGNORE with multiple patterns"
-    known_failure: true
     test_files:
       - path: "a.txt"
       - path: "b.txt"
@@ -383,7 +381,6 @@ cases:
       echo *.log
 
   - name: "GLOBIGNORE implicitly enables dotglob"
-    known_failure: true
     min_oracle_version: 5.2
     test_files:
       - path: "a.txt"
@@ -393,7 +390,6 @@ cases:
       echo *.txt
 
   - name: "Unsetting GLOBIGNORE restores behavior"
-    known_failure: true
     test_files:
       - path: "a.txt"
       - path: "b.txt"
@@ -443,3 +439,45 @@ cases:
       v='\x'
       echo $v/*
       echo "$v/"*
+
+  - name: "GLOBIGNORE removes matches"
+    test_files:
+      - path: "a.log"
+      - path: "b.txt"
+      - path: "c.log"
+      - path: "d/x.log"
+      - path: "d/y.txt"
+    stdin: |
+      GLOBIGNORE='*.log'
+      echo *
+      echo d/*
+      GLOBIGNORE='d/*.log:b*'
+      echo * d/*
+      unset GLOBIGNORE
+      echo *
+
+  - name: "GLOBIGNORE matches dot files but never . and .."
+    test_files:
+      - path: ".hidden"
+      - path: "shown"
+    stdin: |
+      GLOBIGNORE='x'
+      echo *
+      echo .*
+      GLOBIGNORE='.*'
+      echo *
+
+  - name: "GLOBIGNORE removing every match leaves the pattern"
+    ignore_stderr: true # brush words its failglob error differently
+    test_files:
+      - path: "a.log"
+    stdin: |
+      GLOBIGNORE='*'
+      echo *.log
+      shopt -s nullglob
+      echo "[" *.log "]"
+      shopt -u nullglob
+      shopt -s failglob
+      echo *.log
+      echo "status: $?"
+

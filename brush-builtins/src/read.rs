@@ -758,9 +758,9 @@ mod tests {
     // expressed there is a partial sequence that never completes, since it needs a
     // writer held open while `read` gives up on it.
     //
-    // `-t` needs `poll_for_input`, which only the unix backend implements; elsewhere it
-    // reports `Unsupported`, so there's no timeout to observe.
-    #[cfg(unix)]
+    // `-t` needs `poll_for_input`, which only the unix and windows backends implement;
+    // elsewhere it reports `Unsupported`, so there's no timeout to observe.
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn test_read_times_out_mid_sequence_without_losing_the_partial_bytes() {
         let (rx, mut tx) = std::io::pipe().unwrap();
@@ -779,6 +779,24 @@ mod tests {
         drop(tx);
 
         assert!(matches!(result, ReadResult::TimedOut(Some(line)) if line == "\u{c3}"));
+    }
+
+    /// `-t 0` reports whether input is there without reading it: none while the writer
+    /// holds it back, some once it's written, and the end of it once the writer is gone.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn test_read_t_0_checks_for_input() {
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let reader = InputReader::new(rx.into(), Some(Duration::ZERO), None);
+        assert!(!reader.check_input_available());
+
+        tx.write_all(b"x").unwrap();
+        assert!(reader.check_input_available());
+
+        let (rx, tx) = std::io::pipe().unwrap();
+        drop(tx);
+        let reader = InputReader::new(rx.into(), Some(Duration::ZERO), None);
+        assert!(reader.check_input_available());
     }
 
     // ==================== Input that isn't ready yet ====================

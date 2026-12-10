@@ -14,6 +14,12 @@ cases:
     stdin: |
       for f in; do echo $f; done
 
+  - name: "Empty for loop with positional parameters set"
+    stdin: |
+      set -- a b
+      for f in; do echo "[$f]"; done
+      echo done
+
   - name: "for loop without in"
     stdin: |
       set -- a b c

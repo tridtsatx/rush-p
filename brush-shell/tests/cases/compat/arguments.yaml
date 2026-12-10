@@ -61,7 +61,6 @@ cases:
     args: ["+o", "errexit", "-o", "errexit", "-c", 'echo "$-"']
 
   - name: "+O disables a shopt option enabled with -O"
-    known_failure: true # TODO(args): every -O is applied after every +O, so the last one doesn't win
     args: ["-O", "extglob", "+O", "extglob", "-c", "shopt extglob"]
 
   - name: "-c mode -- torture"
@@ -583,7 +582,6 @@ cases:
     args: ["-Onullglob", "-c", "shopt nullglob"]
 
   - name: "+O disables extglob"
-    known_failure: true # brush turns extglob on as the shell starts, after the command line is applied
     args: ["+O", "extglob", "-c", "shopt extglob"]
 
   - name: "+e disables errexit enabled with -e"

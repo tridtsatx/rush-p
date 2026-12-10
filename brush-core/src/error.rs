@@ -454,6 +454,27 @@ impl Error {
         }
     }
 
+    /// Like bash, an unset or null parameter (`set -u`, `${x:?}`) ends a `-c` command string
+    /// with status 127; a script, stdin or a subshell ends with 1.
+    fn ends_command_string_with_not_found(
+        &self,
+        shell: &Shell<impl extensions::ShellExtensions>,
+    ) -> bool {
+        self.is_fatal()
+            && !shell.options().interactive
+            && !shell.is_subshell()
+            && matches!(
+                &*self.kind,
+                ErrorKind::ExpandingUnsetVariable(_)
+                    | ErrorKind::CheckedExpansionError(_)
+                    | ErrorKind::EvalError(crate::arithmetic::EvalError::ExpandingUnsetVariable(_))
+            )
+            && shell
+                .call_stack()
+                .iter()
+                .any(|frame| frame.frame_type.is_command_string())
+    }
+
     /// Converts this error into an execution result for the shell.
     ///
     /// # Arguments
@@ -464,7 +485,11 @@ impl Error {
         shell: &Shell<impl extensions::ShellExtensions>,
     ) -> results::ExecutionResult {
         let next_control_flow = self.to_control_flow(shell);
-        let exit_code = results::ExecutionExitCode::from(&self);
+        let exit_code = if self.ends_command_string_with_not_found(shell) {
+            results::ExecutionExitCode::NotFound
+        } else {
+            results::ExecutionExitCode::from(&self)
+        };
 
         results::ExecutionResult {
             next_control_flow,

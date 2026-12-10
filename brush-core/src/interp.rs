@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::arithmetic::{self, ExpandAndEvaluate};
 use crate::commands::{self, CommandArg};
-use crate::env::{EnvironmentLookup, EnvironmentScope, valid_variable_name};
+use crate::env::{self, EnvironmentLookup, EnvironmentScope, valid_variable_name};
 use crate::extensions::TaskSpawner as _;
 use crate::openfiles::{OpenFile, OpenFiles};
 use crate::results::{
@@ -21,6 +21,8 @@ use crate::{
     ShellFd, builtins, error, expansion, extendedtests, extensions, ioutils, jobs, openfiles, sys,
     tasks, timing,
 };
+
+mod select;
 
 /// Encapsulates the context of execution in a command pipeline.
 struct PipelineExecutionContext<'a, SE: extensions::ShellExtensions> {
@@ -733,6 +735,7 @@ impl Execute for ast::CompoundCommand {
                 Ok(shell.end_subshell(result, || Some(params.stderr(shell))))
             }
             Self::ForClause(f) => f.execute(shell, params).await,
+            Self::SelectClause(s) => select::execute(s, shell, params).await,
             Self::CaseClause(c) => c.execute(shell, params).await,
             Self::IfClause(i) => i.execute(shell, params).await,
             Self::WhileClause(w) => (WhileOrUntil::While, w).execute(shell, params).await,
@@ -877,13 +880,7 @@ impl Execute for ast::ForClauseCommand {
             }
 
             // Update the variable.
-            shell.env_mut().update_or_add(
-                &self.variable_name,
-                ShellValueLiteral::Scalar(value),
-                |_| Ok(()),
-                EnvironmentLookup::Anywhere,
-                EnvironmentScope::Global,
-            )?;
+            assign_loop_variable(shell, &self.variable_name, value)?;
 
             result = self.body.list.execute(shell, params).await?;
             if result.is_return_or_exit() {
@@ -901,6 +898,30 @@ impl Execute for ast::ForClauseCommand {
 
         shell.set_last_exit_status(result.exit_code.into());
         Ok(result)
+    }
+}
+
+/// Assigns a `for` or `select` loop's control variable. Like bash, a nameref control variable
+/// is pointed at each word in turn instead of assigning through it.
+fn assign_loop_variable(
+    shell: &mut Shell<impl extensions::ShellExtensions>,
+    name: &str,
+    value: String,
+) -> Result<(), error::Error> {
+    if let Some(nameref) = shell
+        .env_mut()
+        .get_mut_using_policy(name, EnvironmentLookup::Anywhere)
+        .filter(|var| var.is_treated_as_nameref())
+    {
+        nameref.assign(ShellValueLiteral::Scalar(value), false)
+    } else {
+        shell.env_mut().update_or_add(
+            name,
+            ShellValueLiteral::Scalar(value),
+            |_| Ok(()),
+            EnvironmentLookup::Anywhere,
+            EnvironmentScope::Global,
+        )
     }
 }
 
@@ -1587,6 +1608,16 @@ async fn apply_assignment(
         }
     };
 
+    // An assignment through a name reference goes to what it refers to, an array element
+    // included (`declare -n r='a[1]'; r=x`).
+    let mut variable_name = shell.env().resolve_nameref(variable_name).into_owned();
+    if array_index.is_none()
+        && let Some((array, index)) = env::split_element_name(&variable_name)
+    {
+        array_index = Some(index.to_owned());
+        variable_name = array.to_owned();
+    }
+
     // Expand the values.
     let new_value = match &assignment.value {
         ast::AssignmentValue::Scalar(unexpanded_value) => {
@@ -1638,7 +1669,7 @@ async fn apply_assignment(
         // A scalar or unset/untyped variable becomes an indexed array, so its
         // subscript still needs to be evaluated.
         let will_be_indexed_array =
-            if let Some((_, existing_value)) = shell.env().get(variable_name) {
+            if let Some((_, existing_value)) = shell.env().get(&variable_name) {
                 !matches!(
                     existing_value.value(),
                     ShellValue::AssociativeArray(_)
