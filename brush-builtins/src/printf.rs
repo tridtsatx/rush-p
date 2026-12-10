@@ -47,6 +47,12 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for PrintfCommand {
         // is still reported by uucore itself, in its exit code.
         uucore::error::set_exit_code(0);
 
+        // Worded as bash words it: `bash: printf: x: invalid number`.
+        let message_prefix = match context.shell.current_shell_name() {
+            Some(shell_name) => std::format!("{shell_name}: {}", context.command_name),
+            None => context.command_name.clone(),
+        };
+
         let all_numbers_valid;
         if let Some(variable_name) = self.output_variables.last() {
             // Format to a u8 vector.
@@ -54,7 +60,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for PrintfCommand {
             all_numbers_valid = format(
                 self.format_and_args.as_slice(),
                 &mut result,
-                &context.command_name,
+                &message_prefix,
                 context.stderr(),
             )?;
 
@@ -75,7 +81,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for PrintfCommand {
             all_numbers_valid = format(
                 self.format_and_args.as_slice(),
                 context.stdout(),
-                &context.command_name,
+                &message_prefix,
                 context.stderr(),
             )?;
             context.stdout().flush()?;
