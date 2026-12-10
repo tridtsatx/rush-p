@@ -101,7 +101,7 @@ impl TrapCommand {
         context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
         signal: TrapSignal,
     ) {
-        context.shell.traps_mut().remove_handlers(signal);
+        context.shell.remove_trap(signal);
     }
 
     fn register_handler<I>(
@@ -117,11 +117,9 @@ impl TrapCommand {
         let source_info = context.shell.call_stack().current_pos_as_source_info();
 
         for signal in signals {
-            context.shell.traps_mut().register_handler(
-                signal,
-                handler.to_owned(),
-                source_info.clone(),
-            );
+            context
+                .shell
+                .set_trap(signal, handler.to_owned(), source_info.clone());
         }
     }
 }

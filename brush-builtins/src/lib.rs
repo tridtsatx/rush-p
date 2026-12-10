@@ -39,6 +39,8 @@ mod continue_;
 mod declare;
 #[cfg(feature = "builtin.dirs")]
 mod dirs;
+#[cfg(feature = "builtin.disown")]
+mod disown;
 #[cfg(feature = "builtin.dot")]
 mod dot;
 #[cfg(feature = "builtin.echo")]
@@ -69,7 +71,7 @@ mod help;
 mod history;
 #[cfg(feature = "builtin.jobs")]
 mod jobs;
-#[cfg(all(feature = "builtin.kill", unix))]
+#[cfg(feature = "builtin.kill")]
 mod kill;
 #[cfg(feature = "builtin.let")]
 mod let_;
@@ -96,7 +98,7 @@ mod set;
 mod shift;
 #[cfg(feature = "builtin.shopt")]
 mod shopt;
-#[cfg(all(feature = "builtin.suspend", unix))]
+#[cfg(feature = "builtin.suspend")]
 mod suspend;
 #[cfg(feature = "builtin.test")]
 mod test;

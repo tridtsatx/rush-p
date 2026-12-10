@@ -155,7 +155,7 @@ pub fn default_builtins<SE: brush_core::ShellExtensions>(
         "jobs".into(),
         builtins::Registration::of::<jobs::JobsCommand>(),
     );
-    #[cfg(all(feature = "builtin.kill", unix))]
+    #[cfg(feature = "builtin.kill")]
     m.insert(
         "kill".into(),
         builtins::Registration::of::<kill::KillCommand>(),
@@ -260,7 +260,7 @@ pub fn default_builtins<SE: brush_core::ShellExtensions>(
             "source".into(),
             builtins::Registration::of::<dot::DotCommand>().special(),
         );
-        #[cfg(all(feature = "builtin.suspend", unix))]
+        #[cfg(feature = "builtin.suspend")]
         m.insert(
             "suspend".into(),
             builtins::Registration::of::<suspend::SuspendCommand>(),
@@ -335,10 +335,10 @@ pub fn default_builtins<SE: brush_core::ShellExtensions>(
             builtins::Registration::of::<caller::CallerCommand>(),
         );
 
-        // TODO(disown): implement disown builtin
+        #[cfg(feature = "builtin.disown")]
         m.insert(
             "disown".into(),
-            builtins::Registration::of::<unimp::UnimplementedCommand>(),
+            builtins::Registration::of::<disown::DisownCommand>(),
         );
 
         // TODO(logout): implement logout builtin

@@ -1,7 +1,9 @@
 use std::io::Write;
+use std::str::FromStr as _;
 
+use brush_core::extensions::ProcessSignaler as _;
 use brush_core::traps::TrapSignal;
-use brush_core::{ExecutionExitCode, ExecutionResult, builtins, sys};
+use brush_core::{ExecutionExitCode, ExecutionResult, builtins};
 
 /// Signal a job or process.
 #[derive(winnow_args::Args)]
@@ -18,7 +20,7 @@ pub(crate) struct KillCommand {
 
     /// Number of the signal to send.
     #[arg(short = 'n', value_name = "SIG_NUM")]
-    signal_number: Option<usize>,
+    signal_number: Option<String>,
 
     /// List known signal names.
     #[allow(
@@ -34,123 +36,162 @@ pub(crate) struct KillCommand {
 
 brush_winnow_args_adapter::impl_parse_args!(KillCommand);
 
+/// What `kill` sends: a signal, or nothing (`-0`, `-s 0`), which only checks that the
+/// target is there.
+#[derive(Clone, Copy)]
+enum Sending {
+    Signal(TrapSignal),
+    Check,
+}
+
+/// A signal specification as `kill` takes one: a name with or without `SIG`, or a number.
+fn parse_sigspec(spec: &str) -> Option<Sending> {
+    if spec.parse::<i32>() == Ok(0) {
+        return Some(Sending::Check);
+    }
+    match TrapSignal::from_str(spec) {
+        Ok(signal @ TrapSignal::Signal(_)) => Some(Sending::Signal(signal)),
+        Ok(TrapSignal::Exit | TrapSignal::Debug | TrapSignal::Err | TrapSignal::Return)
+        | Err(_) => None,
+    }
+}
+
 impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for KillCommand {
     type Error = brush_core::Error;
 
     async fn execute(
         self,
-        context: brush_core::ExecutionContext<'_, SE>,
+        mut context: brush_core::ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
-        let mut signal_zero = false;
-
-        let mut trap_signal = TrapSignal::Signal(nix::sys::signal::Signal::SIGTERM);
-
-        // Try parsing the signal name (if specified).
-        if let Some(signal_name) = &self.signal_name {
-            if let Ok(parsed_trap_signal) = TrapSignal::try_from(signal_name.as_str()) {
-                trap_signal = parsed_trap_signal;
-            } else {
-                writeln!(
-                    context.stderr(),
-                    "{}: invalid signal name: {}",
-                    context.command_name,
-                    signal_name
-                )?;
-                return Ok(ExecutionExitCode::InvalidUsage.into());
-            }
-        }
-
-        // Try parsing the signal number (if specified).
-        if let Some(signal_number) = &self.signal_number {
-            if *signal_number == 0 {
-                signal_zero = true;
-            } else {
-                #[expect(clippy::cast_possible_truncation)]
-                #[expect(clippy::cast_possible_wrap)]
-                if let Ok(parsed_trap_signal) = TrapSignal::try_from(*signal_number as i32) {
-                    trap_signal = parsed_trap_signal;
-                } else {
-                    writeln!(
-                        context.stderr(),
-                        "{}: invalid signal number: {}",
-                        context.command_name,
-                        signal_number
-                    )?;
-                    return Ok(ExecutionExitCode::InvalidUsage.into());
-                }
-            }
-        }
-
         // With -l, the remaining args are signals (or exit statuses) to look up.
         if self.list_signals {
             return print_signals(&context, self.args.as_ref());
         }
 
-        // Look through the remaining args for a pid/job spec or a -sigspec style option.
-        let mut pid_or_job_spec = None;
-        for arg in &self.args {
-            // See if this is -sigspec syntax. The sigspec may be a signal name
-            // (e.g., -TERM) or a signal number (e.g., -9, including -0).
-            if let Some(possible_sigspec) = arg.strip_prefix("-") {
-                if Ok(0) == possible_sigspec.parse::<i32>() {
-                    signal_zero = true;
-                } else if let Ok(parsed_trap_signal) = possible_sigspec.parse::<TrapSignal>() {
-                    signal_zero = false;
-                    trap_signal = parsed_trap_signal;
-                } else {
-                    writeln!(
-                        context.stderr(),
-                        "{}: {}: invalid signal specification",
-                        context.command_name,
-                        possible_sigspec
-                    )?;
-                    return Ok(ExecutionResult::general_error());
-                }
-            } else if pid_or_job_spec.is_none() {
-                pid_or_job_spec = Some(arg);
-            } else {
+        let mut sending = None;
+        for spec in [&self.signal_name, &self.signal_number]
+            .into_iter()
+            .flatten()
+        {
+            let Some(parsed) = parse_sigspec(spec) else {
                 writeln!(
                     context.stderr(),
-                    "{}: too many jobs or processes specified",
+                    "{}: {spec}: invalid signal specification",
                     context.command_name
                 )?;
-                return Ok(ExecutionExitCode::InvalidUsage.into());
-            }
+                return Ok(ExecutionResult::general_error());
+            };
+            sending = Some(parsed);
         }
 
-        let Some(pid_or_job_spec) = pid_or_job_spec else {
-            writeln!(context.stderr(), "{}: invalid usage", context.command_name)?;
-            return Ok(ExecutionExitCode::InvalidUsage.into());
-        };
-
-        if pid_or_job_spec.starts_with('%') {
-            // It's a job spec.
-            if let Some(job) = context.shell.jobs_mut().resolve_job_spec(pid_or_job_spec) {
-                if signal_zero {
-                    job.check_signalable()?;
-                } else {
-                    job.kill(trap_signal)?;
-                }
-            } else {
+        // A first operand `-SIG` (`-TERM`, `-SIGTERM`, `-9`, `-0`) names the signal.
+        let mut targets = self.args.as_slice();
+        if sending.is_none()
+            && let Some((first, rest)) = targets.split_first()
+            && let Some(spec) = first.strip_prefix('-')
+            && !spec.is_empty()
+        {
+            let Some(parsed) = parse_sigspec(spec) else {
                 writeln!(
                     context.stderr(),
-                    "{}: {}: no such job",
-                    context.command_name,
-                    pid_or_job_spec
+                    "{}: {spec}: invalid signal specification",
+                    context.command_name
                 )?;
                 return Ok(ExecutionResult::general_error());
-            }
-        } else {
-            let pid = brush_core::int_utils::parse(pid_or_job_spec.as_str(), 10)?;
+            };
+            sending = Some(parsed);
+            targets = rest;
+        }
 
-            // It's a pid.
-            if signal_zero {
-                sys::signal::check_signalable(pid)?;
-            } else {
-                sys::signal::kill_process(pid, trap_signal)?;
+        if targets.is_empty() {
+            writeln!(
+                context.stderr(),
+                "{}: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]",
+                context.command_name
+            )?;
+            return Ok(ExecutionExitCode::InvalidUsage.into());
+        }
+
+        let sending = match sending {
+            Some(sending) => sending,
+            None => Sending::Signal(TrapSignal::from_str("TERM")?),
+        };
+
+        let mut result = ExecutionResult::success();
+        for target in targets {
+            if let Err(message) = send(&mut context, target, sending) {
+                writeln!(context.stderr(), "{}: {message}", context.command_name)?;
+                result = ExecutionResult::general_error();
             }
         }
-        Ok(ExecutionResult::success())
+        Ok(result)
+    }
+}
+
+/// Sends to one target: a job (`%1`), or a process ID, which is the shell's own (`$$`,
+/// `$BASHPID`) or a shell it is a subshell of, a background job's (`$!`), or another
+/// process's. Errors are worded as bash words them.
+fn send(
+    context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+    target: &str,
+    sending: Sending,
+) -> Result<(), String> {
+    if target.starts_with('%') {
+        let Some(job) = context.shell.jobs_mut().resolve_job_spec(target) else {
+            return Err(format!("{target}: no such job"));
+        };
+        let outcome = match sending {
+            Sending::Check => job.check_signalable(),
+            Sending::Signal(signal) => job.kill(signal),
+        };
+        return outcome.map_err(|error| format!("{target}: {}", describe(&error)));
+    }
+
+    let Ok(pid) = brush_core::int_utils::parse::<i32>(target, 10) else {
+        return Err(format!("{target}: arguments must be process or job IDs"));
+    };
+    let process_error = |error: &brush_core::Error| format!("({pid}) - {}", describe(error));
+
+    let shell_target = context
+        .shell
+        .signals()
+        .in_lineage(pid)
+        .or_else(|| brush_core::signals::SignalTarget::job_shell(pid));
+    if let Some(job) = context.shell.jobs_mut().job_by_pid(pid) {
+        return match sending {
+            Sending::Check => job.check_signalable(),
+            Sending::Signal(signal) => job.kill(signal),
+        }
+        .map_err(|error| process_error(&error));
+    }
+    if let Some(shell) = shell_target {
+        return match sending {
+            Sending::Check => Ok(()),
+            Sending::Signal(TrapSignal::Signal(signal)) => shell.send(signal),
+            Sending::Signal(other) => {
+                Err(brush_core::ErrorKind::InvalidSignal(other.to_string()).into())
+            }
+        }
+        .map_err(|error| process_error(&error));
+    }
+
+    let signaler = context.shell.process_signaler();
+    match sending {
+        Sending::Check => signaler.check_process(pid),
+        Sending::Signal(signal) => signaler.signal_process(pid, signal),
+    }
+    .map_err(|error| process_error(&error))
+}
+
+/// The reason a signal could not be sent, as bash (and `strerror`) words it.
+fn describe(error: &brush_core::Error) -> String {
+    match error.kind() {
+        brush_core::ErrorKind::NoSuchProcess => "No such process".to_owned(),
+        brush_core::ErrorKind::PermissionDenied => "Operation not permitted".to_owned(),
+        brush_core::ErrorKind::NotSupportedOnThisPlatform(_) => {
+            "Operation not supported".to_owned()
+        }
+        _ => error.to_string(),
     }
 }
 

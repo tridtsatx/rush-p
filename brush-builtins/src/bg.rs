@@ -20,6 +20,12 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for BgCommand {
         self,
         context: brush_core::ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
+        // As in bash: without job control there is no foreground to move jobs to or from.
+        if !context.shell.options().enable_job_control {
+            writeln!(context.stderr(), "{}: no job control", context.command_name)?;
+            return Ok(ExecutionResult::general_error());
+        }
+
         let mut exit_code = ExecutionResult::success();
 
         if !self.job_specs.is_empty() {
