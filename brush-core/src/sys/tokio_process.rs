@@ -31,8 +31,21 @@ pub(crate) fn spawn(command: LaunchRequest) -> std::io::Result<ChildProcess> {
 
     let mut command = tokio::process::Command::from(compose_std_command(command)?);
     command.kill_on_drop(kill_on_drop);
-    let child = command.spawn()?;
+    Ok(native_child_process(command.spawn()?, process_group))
+}
 
+/// Tracks a native child process a launcher started itself, from the command
+/// [`compose_std_command`] composed (e.g., to start it suspended and put it in a job
+/// first), as the shell tracks those it starts: by its process ID, for job control.
+///
+/// # Arguments
+///
+/// * `child` - The started process.
+/// * `process_group` - The process group it was started in, as requested.
+pub fn native_child_process(
+    child: tokio::process::Child,
+    process_group: ProcessGroup,
+) -> ChildProcess {
     #[expect(clippy::cast_possible_wrap)]
     let pid = child.id().map(|id| id as ProcessId);
     if pid.is_none() {
@@ -48,7 +61,7 @@ pub(crate) fn spawn(command: LaunchRequest) -> std::io::Result<ChildProcess> {
     let exited = child
         .wait_with_output()
         .map(|output| output.map(ExecutionResult::from));
-    Ok(ChildProcess::from_future(exited).native_child(pid, pgid))
+    ChildProcess::from_future(exited).native_child(pid, pgid)
 }
 
 /// Replaces the current process with a new one. Returns only if that fails, with
@@ -64,8 +77,16 @@ pub(crate) fn exec(command: LaunchRequest) -> std::io::Error {
     }
 }
 
-/// Composes the `std::process::Command` that starts a process.
-fn compose_std_command(command: LaunchRequest) -> std::io::Result<std::process::Command> {
+/// Composes the `std::process::Command` that starts a process: its program,
+/// arguments, environment, working directory, descriptors and process group, as the
+/// default launcher starts it. A launcher that starts the process itself (see
+/// [`native_child_process`]) adds to it; whether to kill the process on drop
+/// ([`LaunchRequest::kill_on_drop`]) is left to that launcher.
+///
+/// # Arguments
+///
+/// * `command` - The process to compose the command for.
+pub fn compose_std_command(command: LaunchRequest) -> std::io::Result<std::process::Command> {
     let mut cmd = std::process::Command::new(command.program);
 
     // Override argv[0].
