@@ -199,13 +199,16 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
 
         // Like bash, which reads and runs a string a command at a time, the whole lines
         // before a syntax error run before the error is reported.
-        if let Err(brush_parser::ParseError::ParsingNear(position)) = &parse_result
-            && let Some(prefix) = lines_before(&command, position.line)
-            && let Ok(program) = self.parse_string(prefix)
-        {
-            let result = self
-                .run_parsed_result(Ok(program), source_info, params)
-                .await?;
+        let before_error = match &parse_result {
+            Err(brush_parser::ParseError::ParsingNear(position)) => {
+                lines_before(&command, position.line).and_then(|text| self.parse_string(text).ok())
+            }
+            _ => None,
+        };
+        drop(command);
+        if let Some(program) = before_error {
+            // Boxed: a rare path, kept out of every caller's future.
+            let result = Box::pin(self.run_parsed_result(Ok(program), source_info, params)).await?;
             if !matches!(result.next_control_flow, ExecutionControlFlow::Normal) {
                 return Ok(result);
             }

@@ -285,15 +285,14 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
             MappedPath::Device(device) => return device.open(for_writing),
         };
 
+        let path_to_open = self.absolute_unmapped_path(&path);
+
         // Give platform-specific code a chance to handle special files
-        // (e.g. /dev/null on Windows, which needs to open NUL instead).
-        // This is checked before absolute_path so that paths like /dev/null
-        // are intercepted on platforms where they aren't valid native paths.
-        if let Some(result) = crate::sys::fs::try_open_special_open_file(&path) {
+        // (e.g. /dev/null on Windows, which needs to open NUL instead, and which
+        // the working directory's drive makes absolute there).
+        if let Some(result) = crate::sys::fs::try_open_special_open_file(&path_to_open) {
             return result;
         }
-
-        let path_to_open = self.absolute_unmapped_path(&path);
 
         if let Some(fd_num) = shell_fd_path_to_fd(&path_to_open)
             && let Some(open_file) = params.try_fd(self, fd_num)

@@ -1784,7 +1784,6 @@ pub(crate) async fn setup_redirect(
                     }
 
                     let file_path = expanded_fields.remove(0);
-                    let expanded_file_path: PathBuf = shell.absolute_path(Path::new(&file_path));
 
                     let default_fd_if_unspecified = get_default_fd_for_redirect_kind(kind);
                     let writes = matches!(
@@ -1805,7 +1804,7 @@ pub(crate) async fn setup_redirect(
                             {
                                 // First check to see if the path points to an existing regular
                                 // file.
-                                if !expanded_file_path.is_file() {
+                                if !shell.absolute_path(Path::new(&file_path)).is_file() {
                                     options.create(true);
                                 } else {
                                     options.create_new(true);
