@@ -7,6 +7,27 @@ cases:
       wait $pid
       echo "status: $?"
 
+  - name: "wait reports a job that ended before it, again and again"
+    stdin: |
+      (exit 3) &
+      pid=$!
+      sleep 0.3
+      jobs > /dev/null
+      wait $pid
+      echo "first: $?"
+      wait $pid
+      echo "again: $?"
+
+  - name: "wait without operands forgets the statuses kept"
+    stdin: |
+      (exit 3) &
+      pid=$!
+      wait $pid
+      echo "first: $?"
+      wait
+      wait $pid 2> /dev/null
+      echo "after wait: $?"
+
   - name: "wait for successful PID"
     stdin: |
       (exit 0) &
@@ -104,7 +125,6 @@ cases:
       echo "status: $?"
 
   - name: "wait for a job's $! once it has finished"
-    known_failure: true # TODO(signals): a job's shell code isn't a process to wait for or signal
     stdin: |
       (exit 5) &
       pid=$!

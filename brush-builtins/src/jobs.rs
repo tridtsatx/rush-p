@@ -95,9 +95,9 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for JobsCommand {
             let outcome = job.poll_done()?;
             let line = match &outcome {
                 Some(outcome) => {
-                    finished.push(id);
-                    let state = outcome_text(outcome.as_ref().map_or(1, |r| r.exit_code.into()));
-                    self.line_for(job, Some(&state))
+                    let status = outcome.as_ref().map_or(1, |r| r.exit_code.into());
+                    finished.push((id, status));
+                    self.line_for(job, Some(&outcome_text(status)))
                 }
                 None => self.line_for(job, None),
             };
@@ -105,8 +105,9 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for JobsCommand {
                 writeln!(context.stdout(), "{line}")?;
             }
         }
-        for id in finished {
-            context.shell.jobs_mut().remove(id);
+        // Its status is kept for a later `wait PID`.
+        for (id, status) in finished {
+            context.shell.jobs_mut().remove_waited(id, status);
         }
 
         Ok(result)

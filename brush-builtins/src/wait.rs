@@ -49,28 +49,31 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
         let signals = context.shell.signals().clone();
 
         // The jobs named, in order; operands that name none are reported.
-        let mut result = ExecutionResult::success();
-        let mut named = Vec::with_capacity(self.ids.len());
-        for id in &self.ids {
-            if let Some(job) = find_job(&mut context, id) {
-                named.push(job);
-            } else if id.starts_with('%') {
-                context.report_error(format_args!("{id}: no such job"))?;
-                result = ExecutionResult::new(NOT_A_CHILD);
-            } else if id.parse::<i32>().is_ok() {
-                context.report_error(format_args!("pid {id} is not a child of this shell"))?;
-                result = ExecutionResult::new(NOT_A_CHILD);
-            } else {
-                context.report_error(format_args!("`{id}': not a pid or valid job spec"))?;
-                result = ExecutionExitCode::InvalidUsage.into();
-            }
-        }
+        let (named, mut result) = self.named_jobs(&mut context)?;
 
         if self.wait_for_first_or_next {
+            // One that has ended already is the first.
+            if let Some(&Waited::Ended(pid, status)) = named
+                .iter()
+                .find(|waited| matches!(waited, Waited::Ended(..)))
+            {
+                name_in(
+                    &mut context,
+                    self.variable_to_receive_id.as_deref(),
+                    pid.to_string(),
+                )?;
+                return Ok(ExecutionResult::new(status));
+            }
             let candidates: Vec<usize> = if self.ids.is_empty() {
                 context.shell.jobs().jobs.iter().map(|job| job.id).collect()
             } else {
                 named
+                    .iter()
+                    .filter_map(|waited| match waited {
+                        Waited::Job(id) => Some(*id),
+                        Waited::Ended(..) => None,
+                    })
+                    .collect()
             };
             let first = tokio::select! {
                 biased;
@@ -89,7 +92,19 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
         }
 
         if !self.ids.is_empty() {
-            for id in named {
+            for waited in named {
+                let id = match waited {
+                    Waited::Job(id) => id,
+                    Waited::Ended(pid, status) => {
+                        name_in(
+                            &mut context,
+                            self.variable_to_receive_id.as_deref(),
+                            pid.to_string(),
+                        )?;
+                        result = ExecutionResult::new(status);
+                        continue;
+                    }
+                };
                 let outcome = tokio::select! {
                     biased;
                     interruption = interrupted(&signals) => return Ok(interruption),
@@ -122,6 +137,38 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
     }
 }
 
+impl WaitCommand {
+    /// What the operands name, in order, and the status for those that name nothing (which
+    /// are reported).
+    fn named_jobs(
+        &self,
+        context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+    ) -> Result<(Vec<Waited>, ExecutionResult), brush_core::Error> {
+        let mut result = ExecutionResult::success();
+        let mut named = Vec::with_capacity(self.ids.len());
+        for id in &self.ids {
+            if let Some(job) = find_job(context, id) {
+                named.push(Waited::Job(job));
+            } else if id.starts_with('%') {
+                context.report_error(format_args!("{id}: no such job"))?;
+                result = ExecutionResult::new(NOT_A_CHILD);
+            } else if let Ok(pid) = id.parse::<i32>() {
+                // A job that ended and left the table before this `wait` keeps its status.
+                if let Some(status) = context.shell.jobs().finished_status(pid) {
+                    named.push(Waited::Ended(pid, status));
+                } else {
+                    context.report_error(format_args!("pid {id} is not a child of this shell"))?;
+                    result = ExecutionResult::new(NOT_A_CHILD);
+                }
+            } else {
+                context.report_error(format_args!("`{id}': not a pid or valid job spec"))?;
+                result = ExecutionExitCode::InvalidUsage.into();
+            }
+        }
+        Ok((named, result))
+    }
+}
+
 /// Waits until a signal interrupts `wait`; returns `wait`'s status then, 128+n.
 async fn interrupted(signals: &brush_core::signals::SignalTarget) -> ExecutionResult {
     let signal = signals.interrupted().await;
@@ -141,6 +188,32 @@ fn find_job(
     jobs.job_by_pid(pid).map(|job| job.id)
 }
 
+/// What an operand of `wait` names.
+enum Waited {
+    /// A job in the table, by its ID.
+    Job(usize),
+    /// A job that ended and left the table unwaited for: its process ID and status.
+    Ended(i32, u8),
+}
+
+/// With `-p`, names the job whose status `wait` returns in `variable`.
+fn name_in(
+    context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+    variable: Option<&str>,
+    name: String,
+) -> Result<(), brush_core::Error> {
+    if let Some(variable) = variable {
+        context.shell.env_mut().update_or_add(
+            variable,
+            variables::ShellValueLiteral::Scalar(name),
+            |_| Ok(()),
+            env::EnvironmentLookup::Anywhere,
+            env::EnvironmentScope::Global,
+        )?;
+    }
+    Ok(())
+}
+
 /// Waits for the job with the given ID.
 async fn wait_for(
     context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
@@ -158,30 +231,32 @@ async fn wait_for(
     }
 }
 
-/// Takes a finished job out of the table, as bash forgets a job once `wait` has reported
-/// it, and returns its status; with `-p`, names it in `variable` (by process ID, or job ID
-/// if it has none).
+/// Takes a finished job out of the table, keeping its status for a later `wait PID` as bash
+/// does, and returns the status; with `-p`, names it in `variable` (by process ID, or job
+/// ID if it has none).
 fn finish(
     context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
     id: usize,
     outcome: Result<ExecutionResult, brush_core::Error>,
     variable: Option<&str>,
 ) -> Result<ExecutionResult, brush_core::Error> {
-    let job = context.shell.jobs_mut().remove(id);
-    if let Some(variable) = variable {
-        let name = job
-            .as_ref()
-            .and_then(brush_core::jobs::Job::representative_pid)
-            .map_or_else(|| id.to_string(), |pid| pid.to_string());
-        context.shell.env_mut().update_or_add(
-            variable,
-            variables::ShellValueLiteral::Scalar(name),
-            |_| Ok(()),
-            env::EnvironmentLookup::Anywhere,
-            env::EnvironmentScope::Global,
-        )?;
-    }
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            context.shell.jobs_mut().remove(id);
+            return Err(error);
+        }
+    };
+    let job = context
+        .shell
+        .jobs_mut()
+        .remove_waited(id, u8::from(outcome.exit_code));
+    let name = job
+        .as_ref()
+        .and_then(brush_core::jobs::Job::representative_pid)
+        .map_or_else(|| id.to_string(), |pid| pid.to_string());
+    name_in(context, variable, name)?;
     // Take the job's status, but not its control flow: an `exit` in a background job ends
     // only that job.
-    Ok(outcome?.exit_code.into())
+    Ok(outcome.exit_code.into())
 }

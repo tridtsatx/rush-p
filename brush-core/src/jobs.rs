@@ -30,7 +30,15 @@ pub struct JobManager {
 
     /// The process ID of the last background job started (`$!`), kept once the job is gone.
     last_background_pid: Option<sys::process::ProcessId>,
+
+    /// The statuses of jobs that ended and left the table, by process ID: a later `wait PID`
+    /// still reports one, again and again, as bash's does. Oldest first, at most
+    /// [`FINISHED_STATUSES`].
+    finished: std::collections::VecDeque<(sys::process::ProcessId, u8)>,
 }
+
+/// How many ended jobs' statuses are kept for `wait`; bash keeps about as many (`CHILD_MAX`).
+const FINISHED_STATUSES: usize = 1024;
 
 /// A job as `jobs` lists it, without the job itself.
 #[derive(Clone, Debug)]
@@ -156,7 +164,41 @@ impl JobManager {
             jobs: Vec::new(),
             parent_jobs,
             last_background_pid: self.last_background_pid,
+            finished: std::collections::VecDeque::new(),
         }
+    }
+
+    /// The status of a job that ended and left the table, by its process ID (`$!`), as
+    /// `wait PID` reports it.
+    pub fn finished_status(&self, pid: sys::process::ProcessId) -> Option<u8> {
+        self.finished
+            .iter()
+            .rev()
+            .find(|(ended, _)| *ended == pid)
+            .map(|(_, status)| *status)
+    }
+
+    /// Keeps the status of a job leaving the table, for [`Self::finished_status`].
+    fn remember(&mut self, pid: Option<sys::process::ProcessId>, status: u8) {
+        let Some(pid) = pid else {
+            return;
+        };
+        if self.finished.len() == FINISHED_STATUSES {
+            self.finished.pop_front();
+        }
+        self.finished.push_back((pid, status));
+    }
+
+    /// Removes a job `wait` has reported, keeping its status for a later `wait PID`.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The job's ID.
+    /// * `status` - Its status.
+    pub fn remove_waited(&mut self, id: usize, status: u8) -> Option<Job> {
+        let job = self.remove(id)?;
+        self.remember(job.representative_pid(), status);
+        Some(job)
     }
 
     /// The process ID of the last background job started (`$!`), if any.
@@ -264,6 +306,8 @@ impl JobManager {
             // whatever they were.
             let _ = job.wait().await?;
         }
+        // As bash's, it forgets every status kept for a later `wait PID` too.
+        self.finished.clear();
 
         Ok(self.sweep_completed_jobs())
     }
@@ -302,8 +346,12 @@ impl JobManager {
 
         let mut i = 0;
         while i != self.jobs.len() {
+            let pid = self.jobs[i].representative_pid();
             if let Some(result) = self.jobs[i].poll_done()? {
                 let job = self.jobs.remove(i);
+                if let Ok(result) = &result {
+                    self.remember(pid, u8::from(result.exit_code));
+                }
                 results.push((job, result));
             } else if matches!(self.jobs[i].state, JobState::Done) {
                 // TODO(jobs): This is a workaround to remove jobs that are done but for which we
