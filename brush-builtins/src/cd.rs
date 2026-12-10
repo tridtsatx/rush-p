@@ -80,7 +80,8 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CdCommand {
                 return error::unimp("cd -e");
             }
 
-            target_dir = context.shell.absolute_path(target_dir).canonicalize()?;
+            target_dir =
+                brush_core::sys::fs::canonicalize(&context.shell.absolute_path(target_dir))?;
         }
 
         context.shell.set_working_dir(&target_dir)?;

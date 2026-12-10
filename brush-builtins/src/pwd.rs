@@ -37,7 +37,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for PwdCommand {
                 .do_not_resolve_symlinks_when_changing_dir;
 
         if should_canonicalize {
-            cwd = cwd.canonicalize()?.into();
+            cwd = brush_core::sys::fs::canonicalize(&cwd)?.into();
         }
 
         writeln!(context.stdout(), "{}", cwd.to_string_lossy())?;
