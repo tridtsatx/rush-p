@@ -1,6 +1,6 @@
 use brush_core::{ErrorKind, ExecutionResult, builtins};
 use cfg_if::cfg_if;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 use nix::sys::stat::Mode;
 use std::io::Write;
 
@@ -34,7 +34,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UmaskCommand {
             if mode.starts_with(|c: char| c.is_ascii_digit()) {
                 // Like bash, take any mode that starts with a digit as octal, and refuse
                 // one with a digit that isn't octal or a value past 07777.
-                let parsed = brush_core::int_utils::parse::<nix::sys::stat::mode_t>(mode, 8)
+                let parsed = brush_core::int_utils::parse::<ModeT>(mode, 8)
                     .ok()
                     .filter(|value| *value <= 0o7777);
 
@@ -86,11 +86,25 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UmaskCommand {
     }
 }
 
+#[cfg(unix)]
+type ModeT = nix::sys::stat::mode_t;
+#[cfg(windows)]
+type ModeT = u32;
+
 cfg_if! {
     if #[cfg(any(target_os = "linux", target_os = "android"))] {
         fn get_umask() -> Result<u32, brush_core::Error> {
             let umask = procfs::process::Process::myself().ok().and_then(|me| me.status().ok()).and_then(|status| status.umask);
             umask.ok_or_else(|| brush_core::ErrorKind::InvalidUmask.into())
+        }
+    } else if #[cfg(windows)] {
+        // Windows files have no Unix mode bits for a umask to clear, so the process keeps
+        // one only for scripts to read and set, starting from the usual 022.
+        static UMASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0o022);
+
+        #[expect(clippy::unnecessary_wraps)]
+        fn get_umask() -> Result<u32, brush_core::Error> {
+            Ok(UMASK.load(std::sync::atomic::Ordering::Relaxed))
         }
     } else {
         #[expect(clippy::unnecessary_wraps)]
@@ -102,10 +116,21 @@ cfg_if! {
     }
 }
 
-fn set_umask(value: nix::sys::stat::mode_t) -> Result<(), brush_core::Error> {
+#[cfg(unix)]
+fn set_umask(value: ModeT) -> Result<(), brush_core::Error> {
     // value of mode_t can be platform dependent
     let mode = nix::sys::stat::Mode::from_bits(value).ok_or_else(|| ErrorKind::InvalidUmask)?;
     nix::sys::stat::umask(mode);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[expect(clippy::unnecessary_wraps)]
+fn set_umask(value: ModeT) -> Result<(), brush_core::Error> {
+    if value > 0o777 {
+        return Err(ErrorKind::InvalidUmask.into());
+    }
+    UMASK.store(value, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
