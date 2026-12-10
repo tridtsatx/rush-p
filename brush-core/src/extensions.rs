@@ -264,7 +264,7 @@ impl Device {
         }
         let fill: fn(&mut [u8]) = match self {
             Self::Null | Self::Zero => |_| (),
-            Self::Random => |block| rand::fill(block),
+            Self::Random => rand::fill::<u8>,
         };
         let (reader, mut writer) = sys::pipes::pipe()?;
         std::thread::Builder::new()
