@@ -3,7 +3,7 @@ use itertools::Itertools;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::arithmetic::{self, ExpandAndEvaluate};
 use crate::commands::{self, CommandArg};
@@ -1215,7 +1215,9 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                 CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
                     if let Err(e) = setup_redirect(&mut context.shell, &mut params, redirect).await
                     {
-                        writeln!(params.stderr(&context.shell), "error: {e}")?;
+                        context
+                            .shell
+                            .display_error(&mut params.stderr(&context.shell), &e)?;
                         return Ok(ExecutionResult::general_error().into());
                     }
                 }
@@ -1842,6 +1844,13 @@ pub(crate) async fn setup_redirect(
 
                     let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
 
+                    let truncates = matches!(
+                        kind,
+                        ast::IoFileRedirectKind::Write | ast::IoFileRedirectKind::Clobber
+                    );
+                    let modifies = writes || matches!(kind, ast::IoFileRedirectKind::ReadAndWrite);
+                    check_redirect(shell, &file_path, modifies, truncates)?;
+
                     // The path as written: the shell resolves it as it opens it.
                     let opened_file = shell
                         .open_file(&options, writes, Path::new(&file_path), params)
@@ -2003,8 +2012,10 @@ fn setup_redirect_output_and_error_to(
     file_path: &str,
     append: bool,
 ) -> Result<(), error::Error> {
-    let abs_file_path: PathBuf = shell.absolute_path(Path::new(file_path));
+    check_redirect(shell, file_path, true, !append)?;
+
     // Opened as written: the shell resolves it as it opens it.
+    let written_path = file_path;
     let file_path = Path::new(file_path);
 
     let mut file_options = std::fs::File::options();
@@ -2018,7 +2029,7 @@ fn setup_redirect_output_and_error_to(
         .open_file(&file_options, true, file_path, params)
         .map_err(|err| {
             error::ErrorKind::RedirectionFailure(
-                abs_file_path.to_string_lossy().to_string(),
+                written_path.to_owned(),
                 error::io_error_message(&err),
             )
         })?;
@@ -2029,6 +2040,30 @@ fn setup_redirect_output_and_error_to(
     params.open_files.set_fd(OpenFiles::STDERR_FD, stderr_file);
 
     Ok(())
+}
+
+/// Asks the shell's [`CommandPolicy`](extensions::CommandPolicy) about the file a
+/// redirection is about to open, as the script names it.
+fn check_redirect(
+    shell: &Shell<impl extensions::ShellExtensions>,
+    file_path: &str,
+    writes: bool,
+    truncates: bool,
+) -> Result<(), error::Error> {
+    use extensions::CommandPolicy as _;
+
+    let redirect = extensions::PolicyRedirect {
+        path: Path::new(file_path),
+        writes,
+        truncates,
+        working_dir: shell.working_dir(),
+    };
+    shell
+        .command_policy()
+        .check_redirect(&redirect)
+        .map_err(|denial| {
+            error::ErrorKind::DeniedByPolicy(file_path.to_owned(), denial.reason).into()
+        })
 }
 
 const fn get_default_fd_for_redirect_kind(kind: &ast::IoFileRedirectKind) -> ShellFd {

@@ -63,10 +63,12 @@ impl<'a> Invocation<'a> {
 
 /// Misuse of a builtin: a problem with how it was invoked.
 ///
-/// A parser returns one from [`ParseArgs::parse`]. The shell writes its
-/// message to the builtin's standard error, as it is, and the command fails
-/// with the invalid-usage status (2). A request for help ([`UsageError::help`])
-/// goes to standard output instead, with the same status, as in bash.
+/// A parser returns one from [`ParseArgs::parse`]. The shell reports it as it
+/// reports any error ([`ErrorKind::InvalidUsage`](crate::ErrorKind::InvalidUsage),
+/// through the shell's error formatter, on the builtin's standard error), and the
+/// command fails with the invalid-usage status (2). A request for help
+/// ([`UsageError::help`]) goes to standard output instead, as it is, with the same
+/// status, as in bash.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct UsageError {

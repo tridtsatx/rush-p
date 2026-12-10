@@ -202,6 +202,9 @@ pub struct RuntimeOptions {
     pub kill_external_commands_on_drop: bool,
     /// Maximum function call depth.
     pub max_function_call_depth: Option<usize>,
+    /// Most bytes a command substitution keeps of its command's output; see
+    /// [`CreateOptions::max_command_substitution_bytes`].
+    pub max_command_substitution_bytes: Option<usize>,
 }
 
 impl RuntimeOptions {
@@ -252,6 +255,7 @@ impl RuntimeOptions {
             glob_skip_dots: true,
             patsub_replacement: true,
             max_function_call_depth: create_options.max_function_call_depth,
+            max_command_substitution_bytes: create_options.max_command_substitution_bytes,
             ..Self::default()
         };
 

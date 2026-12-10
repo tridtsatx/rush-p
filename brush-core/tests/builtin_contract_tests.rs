@@ -232,19 +232,20 @@ async fn a_declaration_utility_receives_its_assignments_unsplit() -> Result<()> 
 }
 
 #[tokio::test]
-async fn a_usage_error_is_written_as_it_is_and_the_builtin_does_not_run() -> Result<()> {
+async fn a_usage_error_is_reported_as_an_error_and_the_builtin_does_not_run() -> Result<()> {
+    // As the shell's error formatter words any error: the default one says `error: `.
     let mut shell = new_shell().await?;
     assert_eq!(
         run(&mut shell, "fussy bad").await?,
         Output {
             status: 2,
             stdout: String::new(),
-            stderr: "fussy: bad: invalid argument\n".to_owned(),
+            stderr: "error: fussy: bad: invalid argument\n".to_owned(),
         }
     );
     assert_eq!(
         run(&mut shell, "picky a b").await?.stderr,
-        "picky: too many arguments\n"
+        "error: picky: too many arguments\n"
     );
     Ok(())
 }
