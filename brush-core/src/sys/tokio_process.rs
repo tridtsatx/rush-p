@@ -34,9 +34,11 @@ pub(crate) fn spawn(command: LaunchRequest) -> std::io::Result<ChildProcess> {
     Ok(native_child_process(command.spawn()?, process_group))
 }
 
-/// Tracks a native child process a launcher started itself, from the command
-/// [`compose_std_command`] composed (e.g., to start it suspended and put it in a job
-/// first), as the shell tracks those it starts: by its process ID, for job control.
+/// Tracks a native child process a launcher started itself.
+///
+/// The process comes from the command [`compose_std_command`] composed (e.g., to start it
+/// suspended and put it in a job first); the shell tracks it as those it starts: by its
+/// process ID, for job control.
 ///
 /// # Arguments
 ///
@@ -77,9 +79,10 @@ pub(crate) fn exec(command: LaunchRequest) -> std::io::Error {
     }
 }
 
-/// Composes the `std::process::Command` that starts a process: its program,
-/// arguments, environment, working directory, descriptors and process group, as the
-/// default launcher starts it. A launcher that starts the process itself (see
+/// Composes the `std::process::Command` that starts a process.
+///
+/// It has the program, arguments, environment, working directory, descriptors and
+/// process group, as the default launcher starts it. A launcher that starts the process itself (see
 /// [`native_child_process`]) adds to it; whether to kill the process on drop
 /// ([`LaunchRequest::kill_on_drop`]) is left to that launcher.
 ///
