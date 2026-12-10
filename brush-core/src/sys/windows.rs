@@ -15,7 +15,7 @@ pub mod signal {
     pub use tokio::signal::ctrl_c as await_ctrl_c;
 }
 
-pub use crate::sys::stubs::terminal;
+pub mod terminal;
 pub use crate::sys::tokio_process as process;
 pub(crate) use crate::sys::tokio_tasks as tasks;
 pub(crate) mod users;
