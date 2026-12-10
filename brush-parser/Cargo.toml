@@ -1,7 +1,7 @@
 [package]
-name = "brush-parser"
-description = "POSIX/bash shell tokenizer and parsers (used by brush-shell)"
-version = "0.5.0"
+name = "rush-p-parser"
+description = "POSIX/bash shell tokenizer and parsers (rush-p: the brush-parser fork used by Pled Harness)"
+version = "0.5.0-pled.1"
 authors.workspace = true
 categories.workspace = true
 edition.workspace = true
@@ -9,12 +9,14 @@ keywords.workspace = true
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 
 [lints]
 workspace = true
 
 [lib]
+name = "brush_parser"
 bench = false
 
 [features]

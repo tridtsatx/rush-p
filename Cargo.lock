@@ -385,30 +385,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "brush-builtins"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "brush-core",
- "brush-parser",
- "brush-winnow-args-adapter",
- "cfg-if",
- "fancy-regex 0.20.2",
- "itertools 0.15.0",
- "nix 0.32.0",
- "pretty_assertions",
- "procfs",
- "rlimit",
- "strum",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "utf8-chars",
- "uucore",
- "winnow-args",
-]
-
-[[package]]
 name = "brush-bundled-tests"
 version = "0.1.0"
 dependencies = [
@@ -422,52 +398,10 @@ name = "brush-clap-adapter"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "brush-core",
  "clap",
+ "rush-p-core",
  "thiserror 2.0.21",
  "tokio",
-]
-
-[[package]]
-name = "brush-core"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "async-recursion",
- "async-trait",
- "bon",
- "brush-parser",
- "cached",
- "cfg-if",
- "check_elevation",
- "color-print",
- "command-fds",
- "fancy-regex 0.20.2",
- "futures",
- "getrandom 0.4.4",
- "hostname",
- "inherent",
- "itertools 0.15.0",
- "jiff 1.1.1",
- "libc",
- "nix 0.32.0",
- "normalize-path",
- "pretty_assertions",
- "rand 0.10.4",
- "rpds",
- "rustix",
- "serde",
- "strum",
- "strum_macros",
- "tempfile",
- "terminal_size",
- "terminfo",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
- "uzers",
- "whoami",
 ]
 
 [[package]]
@@ -563,8 +497,8 @@ dependencies = [
 name = "brush-experimental-builtins"
 version = "0.2.0"
 dependencies = [
- "brush-core",
- "brush-winnow-args-adapter",
+ "rush-p-core",
+ "rush-p-winnow-args-adapter",
  "serde_json",
  "winnow-args",
 ]
@@ -575,10 +509,10 @@ version = "0.2.2"
 dependencies = [
  "anyhow",
  "assert_cmd",
- "brush-core",
  "brush-interactive",
- "brush-parser",
  "libfuzzer-sys",
+ "rush-p-core",
+ "rush-p-parser",
  "tokio",
 ]
 
@@ -587,43 +521,18 @@ name = "brush-interactive"
 version = "0.5.0"
 dependencies = [
  "bon",
- "brush-core",
- "brush-parser",
  "indexmap",
  "nu-ansi-term",
  "pretty_assertions",
  "radix_trie",
  "reedline",
+ "rush-p-core",
+ "rush-p-parser",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "unicode-width 0.2.3",
  "vt100",
-]
-
-[[package]]
-name = "brush-parser"
-version = "0.5.0"
-dependencies = [
- "anyhow",
- "arbitrary",
- "bon",
- "cached",
- "criterion",
- "getrandom 0.4.4",
- "indenter",
- "insta",
- "miette",
- "peg",
- "pretty_assertions",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tracing",
- "utf8-chars",
- "uuid",
- "winnow",
- "yaml_serde",
 ]
 
 [[package]]
@@ -633,14 +542,10 @@ dependencies = [
  "anyhow",
  "assert_cmd",
  "assert_fs",
- "brush-builtins",
- "brush-core",
  "brush-coreutils-builtins",
  "brush-experimental-builtins",
  "brush-interactive",
- "brush-parser",
  "brush-test-harness",
- "brush-winnow-args-adapter",
  "clap",
  "color-print",
  "colored",
@@ -663,6 +568,10 @@ dependencies = [
  "predicates",
  "pretty_assertions",
  "regex",
+ "rush-p-builtins",
+ "rush-p-core",
+ "rush-p-parser",
+ "rush-p-winnow-args-adapter",
  "schemars",
  "serde",
  "serde_json",
@@ -708,14 +617,6 @@ dependencies = [
  "version-compare",
  "walkdir",
  "yaml_serde",
-]
-
-[[package]]
-name = "brush-winnow-args-adapter"
-version = "0.1.0"
-dependencies = [
- "brush-core",
- "winnow-args",
 ]
 
 [[package]]
@@ -3752,6 +3653,105 @@ dependencies = [
  "archery",
  "serde",
  "smallvec",
+]
+
+[[package]]
+name = "rush-p-builtins"
+version = "0.3.0-pled.1"
+dependencies = [
+ "anyhow",
+ "cfg-if",
+ "fancy-regex 0.20.2",
+ "itertools 0.15.0",
+ "nix 0.32.0",
+ "pretty_assertions",
+ "procfs",
+ "rlimit",
+ "rush-p-core",
+ "rush-p-parser",
+ "rush-p-winnow-args-adapter",
+ "strum",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "utf8-chars",
+ "uucore",
+ "winnow-args",
+]
+
+[[package]]
+name = "rush-p-core"
+version = "0.6.0-pled.1"
+dependencies = [
+ "anyhow",
+ "async-recursion",
+ "async-trait",
+ "bon",
+ "cached",
+ "cfg-if",
+ "check_elevation",
+ "color-print",
+ "command-fds",
+ "fancy-regex 0.20.2",
+ "futures",
+ "getrandom 0.4.4",
+ "hostname",
+ "inherent",
+ "itertools 0.15.0",
+ "jiff 1.1.1",
+ "libc",
+ "nix 0.32.0",
+ "normalize-path",
+ "pretty_assertions",
+ "rand 0.10.4",
+ "rpds",
+ "rush-p-parser",
+ "rustix",
+ "serde",
+ "strum",
+ "strum_macros",
+ "tempfile",
+ "terminal_size",
+ "terminfo",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "uzers",
+ "whoami",
+]
+
+[[package]]
+name = "rush-p-parser"
+version = "0.5.0-pled.1"
+dependencies = [
+ "anyhow",
+ "arbitrary",
+ "bon",
+ "cached",
+ "criterion",
+ "getrandom 0.4.4",
+ "indenter",
+ "insta",
+ "miette",
+ "peg",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "utf8-chars",
+ "uuid",
+ "winnow",
+ "yaml_serde",
+]
+
+[[package]]
+name = "rush-p-winnow-args-adapter"
+version = "0.1.0-pled.1"
+dependencies = [
+ "rush-p-core",
+ "winnow-args",
 ]
 
 [[package]]

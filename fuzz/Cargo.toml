@@ -26,9 +26,11 @@ libfuzzer-sys = "0.4"
 tokio = { version = "1.52.3", features = ["rt"] }
 
 [dependencies.brush-core]
+package = "rush-p-core"
 path = "../brush-core"
 
 [dependencies.brush-parser]
+package = "rush-p-parser"
 path = "../brush-parser"
 features = ["arbitrary"]
 

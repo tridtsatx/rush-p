@@ -1,21 +1,23 @@
 [package]
-name = "brush-winnow-args-adapter"
-description = "winnow-args adapter for brush builtins"
-version = "0.1.0"
+name = "rush-p-winnow-args-adapter"
+description = "winnow-args adapter for brush builtins (rush-p fork)"
+version = "0.1.0-pled.1"
 categories.workspace = true
 edition.workspace = true
 keywords.workspace = true
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 
 [lib]
+name = "brush_winnow_args_adapter"
 bench = false
 
 [lints]
 workspace = true
 
 [dependencies]
-brush-core = { version = "^0.6.0", path = "../brush-core" }
+brush-core = { package = "rush-p-core", version = "^0.6.0-pled.1", path = "../brush-core" }
 winnow-args = { version = "0.6.0", default-features = false, features = ["derive", "help-text", "terminal-size"] }

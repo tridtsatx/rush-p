@@ -1,16 +1,18 @@
 [package]
-name = "brush-builtins"
-description = "Builtins for a POSIX/bash shell (used by brush-shell)"
-version = "0.3.0"
+name = "rush-p-builtins"
+description = "Builtins for a POSIX/bash shell (rush-p: the brush-builtins fork used by Pled Harness)"
+version = "0.3.0-pled.1"
 categories.workspace = true
 edition.workspace = true
 keywords.workspace = true
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 
 [lib]
+name = "brush_builtins"
 bench = false
 
 [features]
@@ -128,9 +130,9 @@ default = [
 workspace = true
 
 [dependencies]
-brush-winnow-args-adapter = { version = "^0.1.0", path = "../brush-winnow-args-adapter" }
-brush-core = { version = "^0.6.0", path = "../brush-core" }
-brush-parser = { version = "^0.5.0", path = "../brush-parser" }
+brush-winnow-args-adapter = { package = "rush-p-winnow-args-adapter", version = "^0.1.0-pled.1", path = "../brush-winnow-args-adapter" }
+brush-core = { package = "rush-p-core", version = "^0.6.0-pled.1", path = "../brush-core" }
+brush-parser = { package = "rush-p-parser", version = "^0.5.0-pled.1", path = "../brush-parser" }
 cfg-if = "1.0.4"
 fancy-regex = "0.20.0"
 itertools = "0.15.0"
