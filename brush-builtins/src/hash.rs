@@ -110,6 +110,26 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for HashCommand {
                     .program_location_cache_mut()
                     .set(name, path.clone());
             }
+        } else if self.names.is_empty() {
+            // List the table, as bash does. Hits aren't counted here: each command in the
+            // table was found by running it, so each counts as one.
+            let entries = context.shell.program_location_cache().entries();
+            if entries.is_empty() {
+                writeln!(context.stdout(), "{cmd}: hash table empty")?;
+            } else if self.display_as_usable_input {
+                for (name, path) in entries {
+                    writeln!(
+                        context.stdout(),
+                        "builtin hash -p {} {name}",
+                        path.to_string_lossy()
+                    )?;
+                }
+            } else {
+                writeln!(context.stdout(), "hits\tcommand")?;
+                for (_, path) in entries {
+                    writeln!(context.stdout(), "   1\t{}", path.to_string_lossy())?;
+                }
+            }
         } else {
             for name in &self.names {
                 // Remove from the cache if already hashed.

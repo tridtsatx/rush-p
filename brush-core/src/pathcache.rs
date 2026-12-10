@@ -36,6 +36,13 @@ impl PathCache {
         self.cache.insert(name.into(), path);
     }
 
+    /// Returns the cached names and their paths, sorted by name.
+    pub fn entries(&self) -> Vec<(&str, &PathBuf)> {
+        let mut entries: Vec<_> = self.cache.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        entries.sort_unstable_by_key(|(name, _)| *name);
+        entries
+    }
+
     /// Projects the cache into a shell value.
     pub fn to_value(&self) -> Result<variables::ShellValue, error::Error> {
         let pairs = self
