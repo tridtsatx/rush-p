@@ -194,7 +194,23 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         source_info: &crate::SourceInfo,
         params: &ExecutionParameters,
     ) -> Result<ExecutionResult, error::Error> {
-        let parse_result = self.parse_string(command);
+        let command: String = command.into();
+        let parse_result = self.parse_string(command.as_str());
+
+        // Like bash, which reads and runs a string a command at a time, the whole lines
+        // before a syntax error run before the error is reported.
+        if let Err(brush_parser::ParseError::ParsingNear(position)) = &parse_result
+            && let Some(prefix) = lines_before(&command, position.line)
+            && let Ok(program) = self.parse_string(prefix)
+        {
+            let result = self
+                .run_parsed_result(Ok(program), source_info, params)
+                .await?;
+            if !matches!(result.next_control_flow, ExecutionControlFlow::Normal) {
+                return Ok(result);
+            }
+        }
+
         self.run_parsed_result(parse_result, source_info, params)
             .await
     }
@@ -315,5 +331,27 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         expr: &brush_parser::ast::ArithmeticExpr,
     ) -> Result<i64, error::Error> {
         Ok(expr.eval(self)?)
+    }
+}
+
+/// The text of `text`'s lines before 1-based line `line`, if there are any.
+fn lines_before(text: &str, line: usize) -> Option<&str> {
+    let end = text
+        .match_indices('\n')
+        .nth(line.checked_sub(2)?)
+        .map(|(index, _)| index + 1)?;
+    text.get(..end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lines_before;
+
+    #[test]
+    fn lines_before_a_line() {
+        assert_eq!(lines_before("a\nb\nc", 3), Some("a\nb\n"));
+        assert_eq!(lines_before("a\nb\nc", 2), Some("a\n"));
+        assert_eq!(lines_before("a\nb", 1), None);
+        assert_eq!(lines_before("a", 5), None);
     }
 }
