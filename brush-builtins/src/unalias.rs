@@ -1,5 +1,3 @@
-use std::io::Write;
-
 use brush_core::{ExecutionResult, builtins};
 
 /// Unset a shell alias.
@@ -31,12 +29,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UnaliasCommand {
         } else {
             for alias in &self.aliases {
                 if context.shell.aliases_mut().remove(alias).is_none() {
-                    writeln!(
-                        context.stderr(),
-                        "{}: {}: not found",
-                        context.command_name,
-                        alias
-                    )?;
+                    context.report_error(format_args!("{}: not found", alias))?;
                     exit_code = ExecutionResult::general_error();
                 }
             }

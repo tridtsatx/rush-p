@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Read;
 
 use brush_core::{ErrorKind, ExecutionExitCode, ExecutionResult, builtins, env, error, variables};
 
@@ -68,23 +68,17 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for MapFileCommand {
 
         // Every -O and -u given is checked before reading, and the last one is used.
         if let Some(origin) = self.origin.iter().find(|origin| **origin < 0) {
-            writeln!(
-                context.stderr(),
-                "{}: {origin}: invalid array origin",
-                context.command_name
-            )?;
+            context.report_error(format_args!("{origin}: invalid array origin"))?;
             return Ok(ExecutionExitCode::GeneralError.into());
         }
         let origin = self.origin.last().copied();
 
         if let Some((_, var)) = context.shell.env().get(&self.array_var_name) {
             if var.value().is_associative_array() {
-                writeln!(
-                    context.stderr(),
-                    "{}: {}: not an indexed array",
-                    context.command_name,
+                context.report_error(format_args!(
+                    "{}: not an indexed array",
                     self.array_var_name
-                )?;
+                ))?;
                 return Ok(ExecutionExitCode::GeneralError.into());
             }
         }

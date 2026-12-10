@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use brush_core::{ExecutionResult, builtins, error};
 
@@ -52,7 +52,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CdCommand {
                 if let Some(oldpwd) = context.shell.env_str("OLDPWD") {
                     PathBuf::from(oldpwd.to_string())
                 } else {
-                    writeln!(context.stderr(), "OLDPWD not set")?;
+                    context.report_error("OLDPWD not set")?;
                     return Ok(ExecutionResult::general_error());
                 }
             } else {
@@ -64,7 +64,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CdCommand {
             if let Some(home_var) = context.shell.env_str("HOME") {
                 PathBuf::from(home_var.to_string())
             } else {
-                writeln!(context.stderr(), "HOME not set")?;
+                context.report_error("HOME not set")?;
                 return Ok(ExecutionResult::general_error());
             }
         };
@@ -80,11 +80,17 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CdCommand {
                 return error::unimp("cd -e");
             }
 
-            target_dir =
-                brush_core::sys::fs::canonicalize(&context.shell.absolute_path(target_dir))?;
+            target_dir = match brush_core::sys::fs::canonicalize(
+                &context.shell.absolute_path(&target_dir),
+            ) {
+                Ok(path) => path,
+                Err(err) => return report_failed_change(&context, &target_dir, err.into()),
+            };
         }
 
-        context.shell.set_working_dir(&target_dir)?;
+        if let Err(err) = context.shell.set_working_dir(&target_dir) {
+            return report_failed_change(&context, &target_dir, err);
+        }
 
         // Bash compatibility
         // https://www.gnu.org/software/bash/manual/bash.html#index-cd
@@ -97,4 +103,21 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CdCommand {
 
         Ok(ExecutionResult::success())
     }
+}
+
+/// Reports a directory that `cd` (or `pushd`) can't change to as bash does, naming it as
+/// the script did: `bash: cd: /x: No such file or directory`. Errors that aren't about the
+/// directory are returned.
+pub(crate) fn report_failed_change<SE: brush_core::ShellExtensions>(
+    context: &brush_core::ExecutionContext<'_, SE>,
+    dir: &Path,
+    err: brush_core::Error,
+) -> Result<ExecutionResult, brush_core::Error> {
+    let message = match err.kind() {
+        error::ErrorKind::NotADirectory(_) => "Not a directory".to_owned(),
+        error::ErrorKind::IoError(io_err) => error::io_error_message(io_err),
+        _ => return Err(err),
+    };
+    context.report_error(format_args!("{}: {message}", dir.display()))?;
+    Ok(ExecutionResult::general_error())
 }

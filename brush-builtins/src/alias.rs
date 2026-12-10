@@ -1,5 +1,4 @@
 use itertools::Itertools;
-use std::io::Write;
 
 use brush_core::{ExecutionResult, builtins};
 
@@ -49,11 +48,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for AliasCommand {
                 } else if let Some(value) = context.shell.aliases().get(alias) {
                     write_alias_definition(context.stdout(), alias, value, false, reusable)?;
                 } else {
-                    writeln!(
-                        context.stderr(),
-                        "{}: {alias}: not found",
-                        context.command_name
-                    )?;
+                    context.report_error(format_args!("{alias}: not found"))?;
                     exit_code = ExecutionResult::general_error();
                 }
             }

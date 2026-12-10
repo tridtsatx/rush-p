@@ -97,12 +97,10 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for GetOptsCommand {
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
         // Validate the target variable name.
         if !env::valid_variable_name(&self.variable_name) {
-            writeln!(
-                context.stderr(),
-                "{}: `{}': not a valid identifier",
-                context.command_name,
+            context.report_error(format_args!(
+                "`{}': not a valid identifier",
                 self.variable_name
-            )?;
+            ))?;
             return Ok(ExecutionResult::new(1));
         }
 
@@ -276,10 +274,7 @@ fn resolve_option_argument<SE: brush_core::ShellExtensions>(
                 (String::from(":"), Some(String::from(c)))
             } else {
                 if is_opterr_enabled(context) {
-                    writeln!(
-                        context.stderr(),
-                        "getopts: option requires an argument -- {c}"
-                    )?;
+                    report_to_script(context, format_args!("option requires an argument -- {c}"))?;
                 }
                 (String::from("?"), None)
             };
@@ -299,6 +294,18 @@ fn resolve_option_argument<SE: brush_core::ShellExtensions>(
     }
 }
 
+/// Reports a misused option of the script's own, as bash does: after the script's
+/// name (`$0`), not `getopts`'.
+fn report_to_script<SE: brush_core::ShellExtensions>(
+    context: &brush_core::ExecutionContext<'_, SE>,
+    message: std::fmt::Arguments<'_>,
+) -> std::io::Result<()> {
+    match context.shell.current_shell_name() {
+        Some(shell_name) => writeln!(context.stderr(), "{shell_name}: {message}"),
+        None => writeln!(context.stderr(), "{message}"),
+    }
+}
+
 /// Handles an unknown option character, reporting an error if appropriate.
 fn report_unknown_option<SE: brush_core::ShellExtensions>(
     context: &brush_core::ExecutionContext<'_, SE>,
@@ -306,7 +313,7 @@ fn report_unknown_option<SE: brush_core::ShellExtensions>(
     c: char,
 ) -> Result<(String, Option<String>), brush_core::Error> {
     if !spec.silent_errors && is_opterr_enabled(context) {
-        writeln!(context.stderr(), "getopts: illegal option -- {c}")?;
+        report_to_script(context, format_args!("illegal option -- {c}"))?;
     }
 
     let optarg = if spec.silent_errors {

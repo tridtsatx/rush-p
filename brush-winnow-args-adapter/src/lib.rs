@@ -11,7 +11,9 @@
 //! own.
 //!
 //! The words are parsed where they lie, borrowed rather than copied. Errors
-//! are winnow-args' own (`name: error: …`), followed by the usage line.
+//! are worded as bash words them where it has words for them (`name: -x:
+//! invalid option`), as winnow-args does otherwise, and followed by the usage
+//! line.
 
 mod adapter;
 

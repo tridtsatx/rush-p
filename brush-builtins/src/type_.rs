@@ -56,7 +56,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for TypeCommand {
 
             if resolved_types.is_empty() {
                 if !self.type_only && !self.force_path_search && !self.show_path_only {
-                    writeln!(context.stderr(), "type: {name}: not found")?;
+                    context.report_error(format_args!("{name}: not found"))?;
                 }
 
                 result = ExecutionResult::general_error();

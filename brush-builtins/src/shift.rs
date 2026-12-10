@@ -1,5 +1,3 @@
-use std::io::Write;
-
 use brush_core::{ExecutionExitCode, ExecutionResult, builtins};
 
 /// Shift positional arguments.
@@ -23,11 +21,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ShiftCommand {
         let n = self.n.unwrap_or(1);
 
         if n < 0 {
-            writeln!(
-                context.stderr(),
-                "{}: {n}: shift count out of range",
-                context.command_name
-            )?;
+            context.report_error(format_args!("{n}: shift count out of range"))?;
             return Ok(ExecutionResult::general_error());
         }
 
