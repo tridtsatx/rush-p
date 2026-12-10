@@ -852,25 +852,15 @@ pub(crate) async fn invoke_shell_function(
         }
     }
 
-    let positional_args = args.iter().map(|a| a.to_string());
-
-    // Enter the function; it's left however its body ends, even if it's cancelled.
-    let mut shell =
-        context
-            .shell
-            .enter_function(context.command_name.as_str(), &function, positional_args)?;
-
-    // A function executes within the current shell process and shares its caller's open files,
-    // so the parameters are passed through by shared reference rather than cloned. This prevents
-    // direct mutation of the caller's `ExecutionParameters` open-file table, though the function
-    // may still change the shell's persistent open files via builtins (e.g. `exec`).
-    let result = body.execute(&mut shell, &context.params).await;
-
-    // Leave the function: pop its frame and its local variables.
-    drop(shell);
-
-    // Get the actual execution result from the body of the function.
-    let mut result = result?;
+    let mut result = run_function_body(
+        context.shell,
+        &function,
+        context.command_name.as_str(),
+        args,
+        body,
+        &context.params,
+    )
+    .await?;
 
     // Handle control-flow.
     match result.next_control_flow {
@@ -885,6 +875,38 @@ pub(crate) async fn invoke_shell_function(
     }
 
     Ok(result.into())
+}
+
+/// Runs a function's body in its own frame, then its RETURN trap. A future of its own: the
+/// frame and the result kept across the trap stay out of the future that sets up the
+/// function's redirects, which every function call carries.
+async fn run_function_body<SE: extensions::ShellExtensions>(
+    shell: &mut Shell<SE>,
+    function: &functions::Registration,
+    name: &str,
+    args: &[CommandArg],
+    body: &ast::CompoundCommand,
+    params: &ExecutionParameters,
+) -> Result<ExecutionResult, error::Error> {
+    let positional_args = args.iter().map(|a| a.to_string());
+
+    // Enter the function; it's left however its body ends, even if it's cancelled.
+    let mut shell = shell.enter_function(name, function, positional_args)?;
+
+    // A function executes within the current shell process and shares its caller's open files,
+    // so the parameters are passed through by shared reference rather than cloned. This prevents
+    // direct mutation of the caller's `ExecutionParameters` open-file table, though the function
+    // may still change the shell's persistent open files via builtins (e.g. `exec`).
+    let result = body.execute(&mut shell, params).await;
+
+    // Like bash, the RETURN trap runs as the function returns, still inside it. Boxed: a rare
+    // path, kept out of every function call's future.
+    if shell.traps().handles(traps::TrapSignal::Return) {
+        let _ = Box::pin(shell.invoke_trap_handler(traps::TrapSignal::Return, params)).await?;
+    }
+
+    // Leaving the function (dropping `shell`) pops its frame and its local variables.
+    result
 }
 
 pub(crate) async fn invoke_command_in_subshell_and_get_output(

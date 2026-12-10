@@ -219,6 +219,30 @@ fn parse_for_no_in() -> Result<()> {
     Ok(())
 }
 
+// Select clause
+
+#[test]
+fn parse_select_in() -> Result<()> {
+    let input = "select x in a b; do echo $x; done";
+    let result = test_with_snapshot(input)?;
+    assert_snapshot_redacted!(ParseResult {
+        input,
+        result: &result
+    });
+    Ok(())
+}
+
+#[test]
+fn parse_select_no_in() -> Result<()> {
+    let input = "select x; do echo $x; done";
+    let result = test_with_snapshot(input)?;
+    assert_snapshot_redacted!(ParseResult {
+        input,
+        result: &result
+    });
+    Ok(())
+}
+
 // Case clause
 
 #[test]

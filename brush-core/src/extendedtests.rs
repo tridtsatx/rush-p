@@ -234,10 +234,10 @@ pub(crate) fn apply_unary_predicate_to_str(
             }
         }
         ast::UnaryPredicate::ShellVariableIsSetAndAssigned => Ok(shell.env().is_set(operand)),
-        ast::UnaryPredicate::ShellVariableIsSetAndNameRef => match shell.env().get(operand) {
-            Some((_, reffed)) => Ok(reffed.value().is_set() && reffed.is_treated_as_nameref()),
-            None => Ok(false),
-        },
+        ast::UnaryPredicate::ShellVariableIsSetAndNameRef => Ok(shell
+            .env()
+            .get_using_policy(operand, env::EnvironmentLookup::Anywhere)
+            .is_some_and(|reffed| reffed.value().is_set() && reffed.is_treated_as_nameref())),
     }
 }
 
@@ -482,7 +482,8 @@ async fn apply_binary_predicate(
             let s = expansion::basic_expand_word(shell, params, left).await?;
             let pattern = expansion::basic_expand_pattern(shell, params, right)
                 .await?
-                .set_extended_globbing(shell.options().extended_globbing)
+                // Like bash, `[[ ]]` patterns are extended whatever extglob says.
+                .set_extended_globbing(true)
                 .set_case_insensitive(shell.options().case_insensitive_conditionals);
 
             if shell.options().print_commands_and_arguments {
@@ -507,7 +508,8 @@ async fn apply_binary_predicate(
             let s = expansion::basic_expand_word(shell, params, left).await?;
             let pattern = expansion::basic_expand_pattern(shell, params, right)
                 .await?
-                .set_extended_globbing(shell.options().extended_globbing)
+                // Like bash, `[[ ]]` patterns are extended whatever extglob says.
+                .set_extended_globbing(true)
                 .set_case_insensitive(shell.options().case_insensitive_conditionals);
 
             if shell.options().print_commands_and_arguments {

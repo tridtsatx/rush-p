@@ -1,10 +1,38 @@
 name: "Select statement"
 cases:
   - name: "basic"
-    known_failure: true # TODO(select): select statement not implemented
     stdin: |
       echo "1" | select opt in a b c; do
         echo "selected: $opt"
         break
       done
       echo "after select"
+
+  - name: "menu and prompt on stderr, replies from stdin"
+    stdin: |
+      printf '2\n\n9\nfoo\n 1 \n' | {
+        PS3='pick> '
+        select x in a b; do
+          echo "picked [$x] REPLY=[$REPLY]"
+          [[ $REPLY == ' 1 ' ]] && break
+        done 2>&1
+        echo "status: $?"
+      }
+
+  - name: "end of input ends the loop with status 1"
+    stdin: |
+      select x in a b; do echo "picked $x"; done < /dev/null 2>/dev/null
+      echo "status: $?"
+
+  - name: "positional parameters, continue and an empty list"
+    stdin: |
+      set -- p q
+      printf '1\n2\n' | {
+        select x; do
+          [[ $x == p ]] && continue
+          echo "got $x"
+        done 2>/dev/null
+      }
+      select x in; do echo never; done
+      echo "status: $?"
+

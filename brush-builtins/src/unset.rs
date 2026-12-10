@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
-use brush_core::{ExecutionResult, Shell, builtins};
+use brush_core::{
+    ExecutionResult, Shell, builtins, env::EnvironmentLookup, variables::ShellVariable,
+};
 
 /// Unset a variable.
 #[derive(winnow_args::Args)]
@@ -52,18 +54,26 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UnsetCommand {
             return Ok(ExecutionResult::general_error());
         }
 
-        //
-        // TODO(nameref): implement nameref
-        //
-        if self.name_interpretation.name_references {
-            return brush_core::error::unimp("unset: name references are not yet implemented");
-        }
-
         let unspecified = self.name_interpretation.unspecified();
         let mut failure = None;
 
         #[expect(clippy::needless_continue)]
         for name in &self.names {
+            // `-n` unsets a name reference itself rather than what it refers to; like bash, it
+            // leaves alone a name that isn't a nameref. With `-f` it has no effect.
+            if self.name_interpretation.name_references && !self.name_interpretation.shell_functions
+            {
+                let is_nameref = context
+                    .shell
+                    .env()
+                    .get_using_policy(name, EnvironmentLookup::Anywhere)
+                    .is_some_and(ShellVariable::is_treated_as_nameref);
+                if is_nameref && let Err(e) = context.shell.env_mut().unset_nameref(name) {
+                    failure.get_or_insert(e);
+                }
+                continue;
+            }
+
             if unspecified || self.name_interpretation.shell_variables {
                 // Try to parse the name as a parameter. If we can't, don't bail; it may not be a
                 // valid variable name/parameter but could still be a function name.

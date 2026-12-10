@@ -134,8 +134,25 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         }
 
         let source_info = crate::SourceInfo::from(path.to_owned());
-        let parse_result = self.parse(opened_file);
 
+        // A script in UTF-8 runs as a string does, so that its lines can change how the lines
+        // after them parse; anything else is parsed whole.
+        let mut script = vec![];
+        let mut reader = opened_file;
+        std::io::Read::read_to_end(&mut reader, &mut script)
+            .map_err(|e| error::ErrorKind::FailedSourcingFile(path.to_owned(), e))?;
+        let script = match String::from_utf8(script) {
+            Ok(text) => {
+                let mut frame = self.enter_script(call_type, &source_info, args.map(Into::into));
+                let result = frame
+                    .run_text(text, ParseCaching::No, &source_info, params)
+                    .await?;
+                return Ok(end_script_return(result));
+            }
+            Err(not_utf8) => not_utf8.into_bytes(),
+        };
+
+        let parse_result = self.parse(script.as_slice());
         self.run_in_script_frame(call_type, &source_info, args, parse_result, params)
             .await
     }
@@ -164,21 +181,12 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         parse_result: Result<P, brush_parser::ParseError>,
         params: &ExecutionParameters,
     ) -> Result<ExecutionResult, error::Error> {
-        let mut result = self
+        let result = self
             .enter_script(call_type, source_info, args.map(Into::into))
             .run_parsed_result(parse_result, source_info, params)
             .await?;
 
-        // A `return` that ended the script has been used up at the script's boundary. All
-        // other control flow is preserved.
-        if matches!(
-            result.next_control_flow,
-            ExecutionControlFlow::ReturnFromFunctionOrScript
-        ) {
-            result.next_control_flow = ExecutionControlFlow::Normal;
-        }
-
-        Ok(result)
+        Ok(end_script_return(result))
     }
 
     /// Executes the given string as a shell program, returning the resulting exit status.
@@ -194,28 +202,86 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         source_info: &crate::SourceInfo,
         params: &ExecutionParameters,
     ) -> Result<ExecutionResult, error::Error> {
-        let command: String = command.into();
-        let parse_result = self.parse_string(command.as_str());
+        self.run_text(command.into(), ParseCaching::Yes, source_info, params)
+            .await
+    }
 
-        // Like bash, which reads and runs a string a command at a time, the whole lines
-        // before a syntax error run before the error is reported.
-        let before_error = match &parse_result {
-            Err(brush_parser::ParseError::ParsingNear(position)) => {
-                lines_before(&command, position.line).and_then(|text| self.parse_string(text).ok())
-            }
-            _ => None,
-        };
-        drop(command);
-        if let Some(program) = before_error {
+    /// Runs the text of a shell program. Like bash, which reads and runs a program a line at a
+    /// time, the whole lines before a syntax error run before the error is reported, and when
+    /// they change how the shell parses (`shopt -s extglob`), the rest is parsed again.
+    async fn run_text(
+        &mut self,
+        text: String,
+        caching: ParseCaching,
+        source_info: &crate::SourceInfo,
+        params: &ExecutionParameters,
+    ) -> Result<ExecutionResult, error::Error> {
+        let parse_result = self.parse_text(&text, caching);
+
+        if let Err(brush_parser::ParseError::ParsingNear(position)) = &parse_result {
             // Boxed: a rare path, kept out of every caller's future.
-            let result = Box::pin(self.run_parsed_result(Ok(program), source_info, params)).await?;
-            if !matches!(result.next_control_flow, ExecutionControlFlow::Normal) {
+            let ran = Box::pin(self.run_lines_before_error(
+                &text,
+                position.line,
+                caching,
+                source_info,
+                params,
+            ))
+            .await?;
+            if let Some(result) = ran {
                 return Ok(result);
             }
         }
+        drop(text);
 
         self.run_parsed_result(parse_result, source_info, params)
             .await
+    }
+
+    /// Runs the whole lines of `text` before the syntax error at `line`. Returns the result
+    /// when that ends the program or, as they changed how the shell parses, the rest ran too;
+    /// `None` when the syntax error is still to be reported.
+    async fn run_lines_before_error(
+        &mut self,
+        text: &str,
+        line: usize,
+        caching: ParseCaching,
+        source_info: &crate::SourceInfo,
+        params: &ExecutionParameters,
+    ) -> Result<Option<ExecutionResult>, error::Error> {
+        let Some(program) =
+            lines_before(text, line).and_then(|before| self.parse_text(before, caching).ok())
+        else {
+            return Ok(None);
+        };
+
+        let parser_options = self.parser_options();
+        let result = self
+            .run_parsed_result(Ok(program), source_info, params)
+            .await?;
+        if !matches!(result.next_control_flow, ExecutionControlFlow::Normal) {
+            return Ok(Some(result));
+        }
+        if self.parser_options() == parser_options {
+            return Ok(None);
+        }
+
+        let rest = blank_lines_before(text, line);
+        Box::pin(self.run_text(rest, caching, source_info, params))
+            .await
+            .map(Some)
+    }
+
+    /// Parses the text of a shell program.
+    fn parse_text(
+        &self,
+        text: &str,
+        caching: ParseCaching,
+    ) -> Result<brush_parser::ast::Program, brush_parser::ParseError> {
+        match caching {
+            ParseCaching::Yes => self.parse_string(text),
+            ParseCaching::No => self.parse(text.as_bytes()),
+        }
     }
 
     /// Executes the given command, provided to a shell executable on the command
@@ -341,6 +407,34 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
 }
 
 /// The text of `text`'s lines before 1-based line `line`, if there are any.
+/// Whether a program's text is parsed through the cache of parsed strings: a script file's
+/// isn't, so that the cache holds no whole scripts.
+#[derive(Clone, Copy)]
+enum ParseCaching {
+    Yes,
+    No,
+}
+
+/// Uses up a `return` that ended a script at the script's boundary. All other control flow is
+/// preserved.
+fn end_script_return(mut result: ExecutionResult) -> ExecutionResult {
+    if matches!(
+        result.next_control_flow,
+        ExecutionControlFlow::ReturnFromFunctionOrScript
+    ) {
+        result.next_control_flow = ExecutionControlFlow::Normal;
+    }
+    result
+}
+
+/// Returns `text` with the lines before the given (1-based) line left empty, so that the rest
+/// parses with its line numbers unchanged.
+fn blank_lines_before(text: &str, line: usize) -> String {
+    let rest = lines_before(text, line)
+        .map_or(text, |before| text.get(before.len()..).unwrap_or_default());
+    "\n".repeat(line.saturating_sub(1)) + rest
+}
+
 fn lines_before(text: &str, line: usize) -> Option<&str> {
     let end = text
         .match_indices('\n')
@@ -351,7 +445,7 @@ fn lines_before(text: &str, line: usize) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::lines_before;
+    use super::{blank_lines_before, lines_before};
 
     #[test]
     fn lines_before_a_line() {
@@ -359,5 +453,11 @@ mod tests {
         assert_eq!(lines_before("a\nb\nc", 2), Some("a\n"));
         assert_eq!(lines_before("a\nb", 1), None);
         assert_eq!(lines_before("a", 5), None);
+    }
+
+    #[test]
+    fn blank_lines_before_a_line() {
+        assert_eq!(blank_lines_before("a\nb\nc", 3), "\n\nc");
+        assert_eq!(blank_lines_before("a\nb\nc", 1), "a\nb\nc");
     }
 }

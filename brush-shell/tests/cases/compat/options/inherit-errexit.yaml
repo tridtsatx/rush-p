@@ -74,3 +74,16 @@ cases:
       result=$(echo "start"; false; echo "after false")
       echo "result: $result"
       echo "after"
+
+  - name: "POSIX mode turns inherit_errexit on"
+    stdin: |
+      shopt -q inherit_errexit && echo "on before" || echo "off before"
+      set -o posix
+      set +o posix
+      shopt -q inherit_errexit && echo "on after" || echo "off after"
+      set -e
+      x=$(false; echo "should not print")
+      echo "x=[$x]"
+
+  - name: "--posix turns inherit_errexit on"
+    args: ["--posix", "-c", "shopt -q inherit_errexit && echo on || echo off"]

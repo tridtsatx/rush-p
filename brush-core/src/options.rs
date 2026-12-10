@@ -229,6 +229,8 @@ impl RuntimeOptions {
             command_string_mode: create_options.command_string_mode,
             sh_mode: create_options.sh_mode,
             posix_mode: create_options.posix,
+            // Like bash, POSIX mode turns inherit_errexit on.
+            command_subst_inherits_errexit: create_options.posix,
             print_commands_and_arguments: create_options.print_commands_and_arguments,
             print_shell_input_lines: create_options.verbose,
             treat_unset_variables_as_error: create_options.treat_unset_variables_as_error,

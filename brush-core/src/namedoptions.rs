@@ -425,7 +425,12 @@ static SET_O_OPTIONS: LazyLock<HashMap<&'static str, ShellOptionDef>> = LazyLock
             "posix",
             ShellOptionDef::new(
                 |options| options.posix_mode,
-                |options, value| options.posix_mode = value,
+                |options, value| {
+                    options.posix_mode = value;
+                    // Like bash, entering POSIX mode turns inherit_errexit on; leaving it
+                    // doesn't turn it off.
+                    options.command_subst_inherits_errexit |= value;
+                },
             ),
         ),
         (
