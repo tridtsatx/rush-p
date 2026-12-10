@@ -229,7 +229,6 @@ cases:
 
   # Test C-style constant interpretation
   - name: "printf with quoted character arguments"
-    known_failure: true
     stdin: |
       printf "%d\n" "'A"
       printf "%d\n" '"'
