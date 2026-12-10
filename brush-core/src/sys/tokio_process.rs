@@ -71,7 +71,7 @@ fn compose_std_command(command: LaunchRequest) -> std::io::Result<std::process::
     // Override argv[0].
     // NOTE: Not supported on all platforms.
     cmd.arg0(command.argv0);
-    cmd.args(command.args);
+    commands::set_args(&mut cmd, &command.args);
     cmd.current_dir(command.working_dir);
     cmd.env_clear();
     cmd.envs(command.env);
