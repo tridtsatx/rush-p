@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::io::Write;
 
 use brush_core::{ExecutionResult, Shell, builtins};
 
@@ -47,11 +46,9 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UnsetCommand {
         context: brush_core::ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
         if self.name_interpretation.shell_functions && self.name_interpretation.shell_variables {
-            writeln!(
-                context.stderr(),
-                "{}: cannot simultaneously unset a function and a variable",
-                context.command_name
-            )?;
+            context.report_error(format_args!(
+                "cannot simultaneously unset a function and a variable"
+            ))?;
             return Ok(ExecutionResult::general_error());
         }
 

@@ -84,7 +84,7 @@ impl ExportCommand {
                             func.export();
                         }
                     } else {
-                        writeln!(context.stderr(), "{s}: not a function")?;
+                        context.report_error(format_args!("{s}: not a function"))?;
                         return Ok(ExecutionExitCode::InvalidUsage.into());
                     }
                 }
@@ -157,11 +157,7 @@ impl ExportCommand {
         context: &brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
         word: &str,
     ) -> Result<ExecutionResult, brush_core::Error> {
-        writeln!(
-            context.stderr(),
-            "{}: `{word}': not a valid identifier",
-            context.command_name
-        )?;
+        context.report_error(format_args!("`{word}': not a valid identifier"))?;
         Ok(ExecutionResult::general_error())
     }
 
@@ -215,9 +211,12 @@ impl ExportCommand {
         };
         // Bash names the builtin only when the `-a` conversion is what failed.
         if self.make_indexed_array {
-            write!(context.stderr(), "{}: ", context.command_name)?;
+            context.report_error(format_args!("{name}: {message}"))?;
+        } else if let Some(shell_name) = context.shell.current_shell_name() {
+            writeln!(context.stderr(), "{shell_name}: {name}: {message}")?;
+        } else {
+            writeln!(context.stderr(), "{name}: {message}")?;
         }
-        writeln!(context.stderr(), "{name}: {message}")?;
         Ok(ExecutionResult::general_error())
     }
 }

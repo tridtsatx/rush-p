@@ -547,22 +547,14 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ULimitCommand {
 
         for (resource, value) in resources_to_set {
             if let LimitValue::Invalid(value) = value {
-                writeln!(
-                    context.stderr(),
-                    "{}: {value}: invalid number",
-                    context.command_name
-                )?;
+                context.report_error(format_args!("{value}: invalid number"))?;
                 return Ok(ExecutionResult::general_error());
             }
             // As in bash, a limit out of range stops here; the ones set before it stay set.
             if let LimitValue::Value(v) = value
                 && resource.scaled(v).is_none()
             {
-                writeln!(
-                    context.stderr(),
-                    "{}: {v}: limit out of range",
-                    context.command_name
-                )?;
+                context.report_error(format_args!("{v}: limit out of range"))?;
                 return Ok(ExecutionResult::general_error());
             }
             resource.set(self.hard, &value)?;

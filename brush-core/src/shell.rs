@@ -76,6 +76,9 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     /// Injected process signaler.
     #[cfg_attr(feature = "serde", serde(skip, default = "default_process_signaler"))]
     process_signaler: SE::ProcessSignaler,
+    /// Injected command policy.
+    #[cfg_attr(feature = "serde", serde(skip, default = "default_command_policy"))]
+    command_policy: SE::CommandPolicy,
 
     /// The builtins' state; see [`crate::ExecutionContext::state_mut`].
     #[cfg_attr(feature = "serde", serde(skip, default))]
@@ -186,6 +189,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             task_spawner: self.task_spawner.clone(),
             path_mapper: self.path_mapper.clone(),
             process_signaler: self.process_signaler.clone(),
+            command_policy: self.command_policy.clone(),
             builtin_states: self.builtin_states.clone(),
             traps: self.traps.for_subshell(),
             signals: crate::signals::SignalTarget::for_subshell(&self.signals),
@@ -259,6 +263,7 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
             task_spawner: options.task_spawner,
             path_mapper: options.path_mapper,
             process_signaler: options.process_signaler,
+            command_policy: options.command_policy,
             builtin_states: builtins::BuiltinStates::default(),
             open_files: openfiles::OpenFiles::new(),
             options: runtime_options,
@@ -437,6 +442,16 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
     /// Returns the mapper from the paths a script names to the host's own.
     pub const fn path_mapper(&self) -> &SE::PathMapper {
         &self.path_mapper
+    }
+
+    /// Returns the policy that judges what the shell runs before it runs it.
+    pub const fn command_policy(&self) -> &SE::CommandPolicy {
+        &self.command_policy
+    }
+
+    /// Returns the formatter of the errors the shell reports.
+    pub const fn error_formatter(&self) -> &SE::ErrorFormatter {
+        &self.error_formatter
     }
 
     /// Returns the spawner that starts the tasks the shell runs concurrently with
@@ -695,6 +710,11 @@ fn default_path_mapper<PM: extensions::PathMapper>() -> PM {
 #[cfg(feature = "serde")]
 fn default_process_signaler<PS: extensions::ProcessSignaler>() -> PS {
     PS::default()
+}
+
+#[cfg(feature = "serde")]
+fn default_command_policy<CP: extensions::CommandPolicy>() -> CP {
+    CP::default()
 }
 
 #[cfg(feature = "serde")]

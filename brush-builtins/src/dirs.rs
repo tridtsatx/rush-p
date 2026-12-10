@@ -100,11 +100,9 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for DirsCommand {
                         Signed::Plus(n) => ('+', n),
                         Signed::Minus(n) => ('-', n),
                     };
-                    writeln!(
-                        context.stderr(),
-                        "{}: {sign}{n}: directory stack index out of range",
-                        context.command_name
-                    )?;
+                    context.report_error(format_args!(
+                        "{sign}{n}: directory stack index out of range"
+                    ))?;
                     return Ok(ExecutionResult::general_error());
                 };
                 i..i + 1

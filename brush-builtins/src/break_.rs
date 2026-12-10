@@ -1,5 +1,3 @@
-use std::io::Write;
-
 use brush_core::{ExecutionControlFlow, ExecutionResult, builtins};
 
 /// Breaks out of a control-flow loop.
@@ -22,12 +20,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for BreakCommand {
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
         // A count that isn't positive is reported.
         if self.which_loop <= 0 {
-            writeln!(
-                context.stderr(),
-                "{}: {}: loop count out of range",
-                context.command_name,
-                self.which_loop
-            )?;
+            context.report_error(format_args!("{}: loop count out of range", self.which_loop))?;
             return Ok(ExecutionResult::general_error());
         }
 

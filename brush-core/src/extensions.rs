@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use crate::{
-    Shell, error, extensions, openfiles,
+    CommandArg, Shell, error, extensions, openfiles,
     processes::{ChildProcess, LaunchRequest},
     sys,
     tasks::TaskHandle,
@@ -23,6 +23,8 @@ pub trait ShellExtensions: Clone + Default + Send + Sync + 'static {
     type PathMapper: PathMapper;
     /// Type of the process signaler implementation.
     type ProcessSignaler: ProcessSignaler;
+    /// Type of the command policy implementation.
+    type CommandPolicy: CommandPolicy;
 }
 
 /// Shell extensions implementation constructed from component types.
@@ -33,18 +35,26 @@ pub struct ShellExtensionsImpl<
     TS: TaskSpawner = DefaultTaskSpawner,
     PM: PathMapper = DefaultPathMapper,
     PS: ProcessSignaler = DefaultProcessSignaler,
+    CP: CommandPolicy = DefaultCommandPolicy,
 > {
-    _marker: std::marker::PhantomData<(EF, PL, TS, PM, PS)>,
+    _marker: std::marker::PhantomData<(EF, PL, TS, PM, PS, CP)>,
 }
 
-impl<EF: ErrorFormatter, PL: ProcessLauncher, TS: TaskSpawner, PM: PathMapper, PS: ProcessSignaler>
-    ShellExtensions for ShellExtensionsImpl<EF, PL, TS, PM, PS>
+impl<
+    EF: ErrorFormatter,
+    PL: ProcessLauncher,
+    TS: TaskSpawner,
+    PM: PathMapper,
+    PS: ProcessSignaler,
+    CP: CommandPolicy,
+> ShellExtensions for ShellExtensionsImpl<EF, PL, TS, PM, PS, CP>
 {
     type ErrorFormatter = EF;
     type ProcessLauncher = PL;
     type TaskSpawner = TS;
     type PathMapper = PM;
     type ProcessSignaler = PS;
+    type CommandPolicy = CP;
 }
 
 /// Default shell extensions implementation.
@@ -357,6 +367,96 @@ impl Device {
 pub struct DefaultPathMapper;
 
 impl PathMapper for DefaultPathMapper {}
+
+/// Trait for judging what a script runs, before it runs.
+///
+/// The shell asks it about every simple command once its words are expanded, just
+/// before the command runs, whether it's a builtin, a shell function, or an external
+/// program; and about every file a redirection opens, before the file is opened (and so
+/// before `>` truncates it). A host that runs scripts it doesn't fully trust (e.g., a
+/// coding agent's) judges there what the script's text alone can't show: the value of
+/// `rm -rf "$dir"`'s operand, or of `> "$log"`'s file.
+///
+/// A denied command or redirection doesn't run. The shell reports it as it reports any
+/// failure ([`ErrorKind::DeniedByPolicy`](crate::ErrorKind::DeniedByPolicy), through the
+/// [`ErrorFormatter`]): a denied command's status is 126, a denied redirection's 1, and
+/// the script goes on as after any failed command (`set -e` ends it).
+///
+/// By default, everything is allowed.
+pub trait CommandPolicy: Clone + Default + Send + Sync + 'static {
+    /// Judges a simple command about to run.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The command.
+    fn check_command(&self, command: &PolicyCommand<'_>) -> Result<(), PolicyDenial> {
+        let _ = command;
+        Ok(())
+    }
+
+    /// Judges a file a redirection is about to open.
+    ///
+    /// # Arguments
+    ///
+    /// * `redirect` - The redirection.
+    fn check_redirect(&self, redirect: &PolicyRedirect<'_>) -> Result<(), PolicyDenial> {
+        let _ = redirect;
+        Ok(())
+    }
+}
+
+/// A simple command a [`CommandPolicy`] judges.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PolicyCommand<'a> {
+    /// The command's words, expanded, its name first. A declaration builtin's
+    /// assignments (`local x=1`) are [`CommandArg::Assignment`]s.
+    pub args: &'a [CommandArg],
+    /// The working directory the command runs in.
+    pub working_dir: &'a Path,
+}
+
+/// A redirection a [`CommandPolicy`] judges.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PolicyRedirect<'a> {
+    /// The file, expanded, as the script names it (before any [`PathMapper`] maps it).
+    pub path: &'a Path,
+    /// Whether the file is opened to be written (`>`, `>>`, `>|`, `<>`, `&>`), not only
+    /// read (`<`).
+    pub writes: bool,
+    /// Whether opening the file empties it (`>`, `>|`, `&>`).
+    pub truncates: bool,
+    /// The working directory a relative path is relative to.
+    pub working_dir: &'a Path,
+}
+
+/// Why a [`CommandPolicy`] denied a command or a redirection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyDenial {
+    /// The reason, as the shell reports it after the command's name or the file's
+    /// (`rm: denied by policy: <reason>`).
+    pub reason: String,
+}
+
+impl PolicyDenial {
+    /// Returns a denial for the given reason.
+    ///
+    /// # Arguments
+    ///
+    /// * `reason` - Why.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Default command policy implementation: allows everything.
+#[derive(Clone, Default)]
+pub struct DefaultCommandPolicy;
+
+impl CommandPolicy for DefaultCommandPolicy {}
 
 /// Trait for placeholder behavior (stub for future extension).
 pub trait PlaceholderBehavior: Clone + Default + Send + Sync + 'static {}

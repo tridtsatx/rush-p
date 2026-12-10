@@ -11,7 +11,10 @@ use brush_parser::ast;
 use crate::{
     ErrorKind, ExecutionControlFlow, ExecutionExitCode, ExecutionParameters, ExecutionResult,
     Shell, ShellFd, builtins, commands, env, error, escape,
-    extensions::{self, ProcessLauncher as _, ShellExtensions, TaskSpawner as _},
+    extensions::{
+        self, CommandPolicy as _, PolicyCommand, ProcessLauncher as _, ShellExtensions,
+        TaskSpawner as _,
+    },
     functions,
     interp::{self, Execute, ProcessGroupPolicy},
     openfiles::{self, OpenFiles},
@@ -80,14 +83,35 @@ impl<SE: ShellExtensions> ExecutionContext<'_, SE> {
         self.params.stdin(self.shell)
     }
 
-    /// Returns the standard output file; usable with `write!` et al.
+    /// Returns the standard output file; usable with `write!` et al. An error
+    /// from it says that a write failed (`write error: No space left on
+    /// device`).
     pub fn stdout(&self) -> impl std::io::Write + 'static {
         self.params.stdout(self.shell)
     }
 
-    /// Returns the standard error file; usable with `write!` et al.
+    /// Returns the standard error file; usable with `write!` et al. An error
+    /// from it says what failed (`write error: …`), as from
+    /// [`stdout`](Self::stdout).
     pub fn stderr(&self) -> impl std::io::Write + 'static {
         self.params.stderr(self.shell)
+    }
+
+    /// Writes an error of the command to standard error as bash reports one: after the
+    /// shell's (or the running script's) name and the command's, `bash: cd: HOME not
+    /// set`.
+    ///
+    /// # Arguments
+    ///
+    /// * `message` - What went wrong.
+    pub fn report_error(&self, message: impl Display) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        let mut stderr = self.stderr();
+        match self.shell.current_shell_name() {
+            Some(shell_name) => writeln!(stderr, "{shell_name}: {}: {message}", self.command_name),
+            None => writeln!(stderr, "{}: {message}", self.command_name),
+        }
     }
 
     /// Returns the file descriptor with the given number. Returns `None`
@@ -419,6 +443,18 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         reason = "these unwrap calls should not panic"
     )]
     pub async fn execute(mut self) -> Result<ExecutionSpawnResult, error::Error> {
+        // The host's policy judges the command, whatever runs it. In a block of its own,
+        // so the borrowed command is not kept in this future across its awaits.
+        {
+            let command = PolicyCommand {
+                args: &self.args,
+                working_dir: self.shell.working_dir(),
+            };
+            if let Err(denial) = self.shell.command_policy().check_command(&command) {
+                return Err(ErrorKind::DeniedByPolicy(self.command_name, denial.reason).into());
+            }
+        }
+
         // First see if it's the name of a builtin.
         let builtin = self.shell.builtins().get(&self.command_name).cloned();
 
@@ -860,28 +896,50 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
     }
 
     // Get our own set of parameters we can customize and use.
-    let mut params = params.clone();
-    params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
+    let mut sub_params = params.clone();
+    sub_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
 
     // Set up pipe so we can read the output.
     let (reader, writer) = sys::pipes::pipe()?;
-    params.set_fd(OpenFiles::STDOUT_FD, writer.into());
+    sub_params.set_fd(OpenFiles::STDOUT_FD, writer.into());
 
-    let mut async_reader = sys::async_pipe::AsyncPipeReader::new(reader)?;
+    let async_reader = sys::async_pipe::AsyncPipeReader::new(reader)?;
 
     // The command may block writing to the pipe (e.g., a builtin writing more than the
     // pipe's buffer holds), so don't run it on a thread that drives the runtime's I/O:
     // that thread must stay free to deliver readiness to the reader below.
     let cmd_join_handle = shell
         .task_spawner()
-        .spawn_blocking(run_substitution_command(subshell, params, s))
+        .spawn_blocking(run_substitution_command(subshell, sub_params, s))
         .await;
 
-    let output_str = async_reader.read_to_string().await?;
+    // One byte over the limit tells a cut from output of exactly the limit. The reader is
+    // closed once read, so a command still writing gets a broken pipe and ends.
+    let limit = shell.options().max_command_substitution_bytes;
+    let read_limit = limit.map_or(u64::MAX, |limit| {
+        u64::try_from(limit).map_or(u64::MAX, |limit| limit.saturating_add(1))
+    });
+    let mut output = async_reader.read_to_end(read_limit).await?;
 
     // Now observe the command's completion.
     let run_result = cmd_join_handle.await?;
     let cmd_result = run_result?;
+
+    if let Some(limit) = limit
+        && output.len() > limit
+    {
+        output.truncate(limit);
+        // Not into the middle of a character.
+        if let Err(err) = std::str::from_utf8(&output)
+            && err.error_len().is_none()
+        {
+            output.truncate(err.valid_up_to());
+        }
+        let warning = error::Error::from(ErrorKind::CommandSubstitutionCut(limit));
+        shell.display_error(&mut params.stderr(shell), &warning)?;
+    }
+    let output_str = String::from_utf8(output)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
     // Store the status.
     shell.set_last_exit_status(cmd_result.exit_code.into());

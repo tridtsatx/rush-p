@@ -14,10 +14,12 @@ impl AsyncPipeReader {
         ))?))
     }
 
-    pub(crate) async fn read_to_string(&mut self) -> io::Result<String> {
+    /// Reads until all writers have closed the pipe, or `limit` bytes; then closes
+    /// it.
+    pub(crate) async fn read_to_end(self, limit: u64) -> io::Result<Vec<u8>> {
         use tokio::io::AsyncReadExt;
-        let mut s = String::new();
-        self.0.read_to_string(&mut s).await?;
-        Ok(s)
+        let mut bytes = Vec::new();
+        self.0.take(limit).read_to_end(&mut bytes).await?;
+        Ok(bytes)
     }
 }

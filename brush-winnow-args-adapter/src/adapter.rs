@@ -109,7 +109,9 @@ fn parse_words<T: Args>(name: &str, words: &[String]) -> Result<T, UsageError> {
 
 /// A parse failure as the builtin reports it.
 ///
-/// That is `name: error: …` in winnow-args' words, then the usage line. A
+/// That is bash's wording where bash has one (`name: -x: invalid option`, `name:
+/// -d: option requires an argument`), winnow-args' (`name: …`) otherwise, then
+/// the usage line, `name: usage: …`. The shell puts its own name before it. A
 /// help request is [`UsageError::help`], with the help of the subcommand it
 /// was made in: the short page for `-h` and the long one for `--help`, as
 /// clap's. The shell prints it on standard output. A bare invocation of an
@@ -136,10 +138,20 @@ pub fn to_usage_error<T: Args>(name: &str, error: &Error) -> UsageError {
             }
         }
         _ => UsageError::new(format!(
-            "{name}: error: {}\nusage: {}",
-            error.message(help::Style::PLAIN),
+            "{name}: {}\n{name}: usage: {}",
+            bash_message(error),
             synopsis::<T>(name)
         )),
+    }
+}
+
+/// What a parse failure says, after the builtin's name: bash's words for the two
+/// failures every builtin has, winnow-args' for the rest.
+fn bash_message(error: &Error) -> String {
+    match (error.kind(), error.token()) {
+        (ErrorKind::UnknownFlag, Some(flag)) => format!("{flag}: invalid option"),
+        (ErrorKind::MissingValue, Some(flag)) => format!("{flag}: option requires an argument"),
+        _ => error.message(help::Style::PLAIN),
     }
 }
 
@@ -414,7 +426,7 @@ mod tests {
         let err = <HelpLike as ParseArgs>::parse(Invocation::new("cd", ["-x"])).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "cd: error: unknown flag `-x`\nusage: cd [-P] [target]"
+            "cd: -x: invalid option\ncd: usage: cd [-P] [target]"
         );
     }
 

@@ -164,6 +164,9 @@ pub struct CreateOptions<SE: extensions::ShellExtensions = extensions::DefaultSh
     /// Sends signals to processes that are neither the shell's own nor its jobs'.
     #[builder(default)]
     pub process_signaler: SE::ProcessSignaler,
+    /// Judges what the shell runs before it runs it.
+    #[builder(default)]
+    pub command_policy: SE::CommandPolicy,
     /// Disallow overwriting regular files via output redirection.
     #[builder(default)]
     pub disallow_overwriting_regular_files_via_output_redirection: bool,
@@ -247,6 +250,11 @@ pub struct CreateOptions<SE: extensions::ShellExtensions = extensions::DefaultSh
     pub command_string_mode: bool,
     /// Maximum function call depth.
     pub max_function_call_depth: Option<usize>,
+    /// Most bytes of its command's output a command substitution keeps; unlimited
+    /// when unset. Past it, the shell stops reading, so the command gets a broken pipe
+    /// (as with `| head -c N`), the substitution yields what was read, and a warning
+    /// says so. Keeps a runaway command (`$(yes)`) from taking all memory.
+    pub max_command_substitution_bytes: Option<usize>,
     /// Key bindings helper for the shell to use.
     pub key_bindings: Option<KeyBindingsHelper>,
     /// Brush implementation version.
@@ -261,6 +269,7 @@ impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
             task_spawner: SE::TaskSpawner::default(),
             path_mapper: SE::PathMapper::default(),
             process_signaler: SE::ProcessSignaler::default(),
+            command_policy: SE::CommandPolicy::default(),
             builtin_states: builtins::BuiltinStates::default(),
             traps: traps::TrapHandlerConfig::default(),
             signals: crate::signals::SignalTarget::for_process(),

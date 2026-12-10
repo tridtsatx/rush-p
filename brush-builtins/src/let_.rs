@@ -1,5 +1,3 @@
-use std::io::Write;
-
 use brush_core::{ExecutionResult, arithmetic::Evaluatable, builtins};
 
 /// Evaluate arithmetic expressions.
@@ -28,11 +26,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for LetCommand {
         let mut result = ExecutionResult::success();
 
         if self.exprs.is_empty() {
-            writeln!(
-                context.stderr(),
-                "{}: expression expected",
-                context.command_name
-            )?;
+            context.report_error(format_args!("expression expected"))?;
             return Ok(ExecutionResult::general_error());
         }
 

@@ -1,5 +1,3 @@
-use std::io::Write;
-
 use brush_core::{ExecutionControlFlow, ExecutionExitCode, ExecutionResult, builtins};
 
 /// Return from the current function.
@@ -33,10 +31,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ReturnCommand {
 
             Ok(result)
         } else {
-            let _ = writeln!(
-                context.stderr(),
-                "return: can only be used in a function or sourced script"
-            );
+            let _ = context.report_error("can only `return' from a function or sourced script");
             Ok(ExecutionExitCode::InvalidUsage.into())
         }
     }

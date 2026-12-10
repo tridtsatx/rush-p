@@ -34,7 +34,9 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for PushdCommand {
                 let prev_working_dir = context.shell.working_dir().to_path_buf();
 
                 let dir = std::path::Path::new(dir);
-                context.shell.set_working_dir(dir)?;
+                if let Err(err) = context.shell.set_working_dir(dir) {
+                    return Ok(crate::cd::report_failed_change(&context, dir, err)?);
+                }
 
                 context.shell.directory_stack_mut().push(prev_working_dir);
             }

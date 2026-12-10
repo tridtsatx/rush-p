@@ -164,11 +164,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for SetCommand {
                     );
                     let Some(definition) = named.get(name.as_str()) else {
                         // Like bash, stop at the bad name: what follows is not applied.
-                        writeln!(
-                            context.stderr(),
-                            "{}: {name}: invalid option name",
-                            context.command_name
-                        )?;
+                        context.report_error(format_args!("{name}: invalid option name"))?;
                         return Ok(ExecutionExitCode::InvalidUsage.into());
                     };
                     definition.set(options, *on);

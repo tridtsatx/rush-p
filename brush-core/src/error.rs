@@ -79,7 +79,7 @@ pub enum ErrorKind {
     WorkingDirMissing(PathBuf),
 
     /// Failed to execute command.
-    #[error("failed to execute command '{0}': {1}")]
+    #[error("failed to execute command '{command}': {message}", command = .0, message = io_error_message(.1))]
     FailedToExecuteCommand(String, #[source] std::io::Error),
 
     /// History item was not found.
@@ -128,7 +128,7 @@ pub enum ErrorKind {
     InvalidRedirection,
 
     /// An error occurred while redirecting input or output with the given file.
-    #[error("failed to redirect to {0}: {1}")]
+    #[error("{0}: {1}")]
     RedirectionFailure(String, String),
 
     /// An error occurred evaluating an arithmetic expression.
@@ -176,8 +176,9 @@ pub enum ErrorKind {
     #[error("invalid regex: {0}; expression: '{1}'")]
     InvalidRegexError(fancy_regex::Error, String),
 
-    /// An I/O error occurred.
-    #[error("i/o error: {0}")]
+    /// An I/O error occurred. Displays as the system's message for it
+    /// (`No such file or directory`).
+    #[error("{}", io_error_message(.0))]
     IoError(#[from] std::io::Error),
 
     /// Invalid substitution syntax.
@@ -330,6 +331,23 @@ pub enum ErrorKind {
     /// A glob pattern failed to match any files (failglob).
     #[error("no match: {0}")]
     NoMatch(String),
+
+    /// A builtin was invoked with options or arguments it doesn't take. Displays
+    /// as the builtin worded it (`cd: -Q: invalid option`, then its usage).
+    #[error("{0}")]
+    InvalidUsage(crate::builtins::UsageError),
+
+    /// The shell's [`CommandPolicy`](crate::extensions::CommandPolicy) denied a
+    /// command (named first) or a redirection's file (named first), for the given
+    /// reason.
+    #[error("{0}: denied by policy: {1}")]
+    DeniedByPolicy(String, String),
+
+    /// A command substitution's output went past the shell's limit
+    /// ([`CreateOptions::max_command_substitution_bytes`](crate::CreateOptions)), so
+    /// only the given number of bytes was kept. A warning: the substitution goes on.
+    #[error("warning: command substitution: output cut at {0} bytes")]
+    CommandSubstitutionCut(usize),
 }
 
 /// Trait implementable by built-in commands to represent errors.
@@ -375,6 +393,8 @@ impl From<&ErrorKind> for results::ExecutionExitCode {
             ErrorKind::IntegerExpressionExpected(..) => Self::InvalidUsage,
             ErrorKind::FailedToExecuteCommand(..) => Self::CannotExecute,
             ErrorKind::FunctionNameShadowsSpecialBuiltin { .. } => Self::InvalidUsage,
+            ErrorKind::InvalidUsage(..) => Self::InvalidUsage,
+            ErrorKind::DeniedByPolicy(..) => Self::CannotExecute,
             ErrorKind::IoError(io_err) => io_err.into(),
             ErrorKind::BuiltinError(inner, ..) => inner.as_exit_code(),
             _ => Self::GeneralError,
@@ -473,6 +493,43 @@ impl Error {
     }
 }
 
+/// Returns the message for an I/O error: the system's text (`No such file or
+/// directory`), without the `(os error N)` Rust adds; for the failures bash reports
+/// most (a missing file, a denied permission, ...), POSIX's text on every platform.
+///
+/// # Arguments
+///
+/// * `error` - The error.
+pub fn io_error_message(error: &std::io::Error) -> String {
+    // The system's failures bash reports most, in POSIX's words on every platform (as on
+    // Unix), so a script's error output doesn't depend on Windows' wording.
+    if error.raw_os_error().is_some() {
+        let posix = match error.kind() {
+            std::io::ErrorKind::NotFound => Some("No such file or directory"),
+            std::io::ErrorKind::PermissionDenied => Some("Permission denied"),
+            std::io::ErrorKind::NotADirectory => Some("Not a directory"),
+            std::io::ErrorKind::IsADirectory => Some("Is a directory"),
+            std::io::ErrorKind::AlreadyExists => Some("File exists"),
+            std::io::ErrorKind::DirectoryNotEmpty => Some("Directory not empty"),
+            _ => None,
+        };
+        if let Some(text) = posix {
+            return text.to_owned();
+        }
+    }
+    let message = error.to_string();
+    match message.rsplit_once(" (os error ") {
+        Some((text, code))
+            if code.strip_suffix(')').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            }) =>
+        {
+            text.to_owned()
+        }
+        _ => message,
+    }
+}
+
 /// Convenience function for returning an error for unimplemented functionality.
 ///
 /// # Arguments
@@ -480,4 +537,19 @@ impl Error {
 /// * `msg` - The message to include in the error
 pub fn unimp<T>(msg: &'static str) -> Result<T, Error> {
     Err(ErrorKind::Unimplemented(msg).into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_os_error_bash_reports_is_worded_as_posix_does() {
+        // 2 is a missing file on Unix (ENOENT) and on Windows (ERROR_FILE_NOT_FOUND).
+        let missing = std::io::Error::from_raw_os_error(2);
+        assert_eq!(
+            super::io_error_message(&missing),
+            "No such file or directory"
+        );
+        let custom = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        assert_eq!(super::io_error_message(&custom), "gone");
+    }
 }

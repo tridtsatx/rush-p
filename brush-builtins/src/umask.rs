@@ -39,11 +39,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UmaskCommand {
                     .filter(|value| *value <= 0o7777);
 
                 let Some(parsed) = parsed else {
-                    writeln!(
-                        context.stderr(),
-                        "{}: {mode}: octal number out of range",
-                        context.command_name
-                    )?;
+                    context.report_error(format_args!("{mode}: octal number out of range"))?;
                     return Ok(ExecutionResult::general_error());
                 };
 
@@ -58,7 +54,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UmaskCommand {
                         set_umask(new_umask)?;
                     }
                     Err(message) => {
-                        writeln!(context.stderr(), "{}: {message}", context.command_name)?;
+                        context.report_error(format_args!("{message}"))?;
                         return Ok(ExecutionResult::general_error());
                     }
                 }
