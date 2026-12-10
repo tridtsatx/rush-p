@@ -335,9 +335,91 @@ struct ExpansionFrame {
     /// arithmetic expansion's contents, `<<` is always a shift; see
     /// [`NestedExpansion::is_arithmetic`].)
     arithmetic_command_parens: usize,
+    /// The `case` commands open in a command substitution's contents, innermost last. A
+    /// pattern's `)` closes nothing that was opened, so it must not count as a closing char;
+    /// see [`ExpansionFrame::note_token`].
+    case_states: Vec<CaseState>,
+    /// Whether the next word of a command substitution's contents is in command position,
+    /// where `case` and `esac` are reserved words.
+    at_command_start: bool,
+}
+
+/// How far through a `case` command in a command substitution's contents the tokenizer is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaseState {
+    /// Read `case`; waiting for `in`.
+    AwaitingIn,
+    /// Reading a pattern list, which ends at an unquoted `)`.
+    Pattern,
+    /// Reading an arm's commands, which end at `;;`, `;&`, `;;&` or `esac`.
+    Body,
 }
 
 impl ExpansionFrame {
+    /// Returns whether a `case` pattern list is being read, where `(` and `)` are the
+    /// pattern's own syntax rather than an opener and its closing char.
+    fn in_case_pattern(&self) -> bool {
+        self.case_states.last() == Some(&CaseState::Pattern)
+    }
+
+    /// Notes a token read from a command substitution's own contents, following the `case`
+    /// commands in them, as bash's parser does: without this, `$(case x in x) echo y;; esac)`
+    /// ended at the pattern's `)`.
+    fn note_token(&mut self, token: &Token) {
+        if self.expansion != Some(NestedExpansion::CommandSubstitution) {
+            return;
+        }
+        let text = token.to_str().trim_matches(is_blank);
+        if text.is_empty() {
+            return;
+        }
+        let at_command_start = std::mem::take(&mut self.at_command_start);
+        let top = self.case_states.last().copied();
+        let next = match (token, text, top) {
+            (Token::Operator(..), ")", Some(CaseState::Pattern)) => Some(CaseState::Body),
+            (Token::Operator(..), ";;" | ";&" | ";;&", Some(CaseState::Body))
+            | (Token::Word(..), "in", Some(CaseState::AwaitingIn)) => Some(CaseState::Pattern),
+            _ => top,
+        };
+        if let (Some(state), Some(next)) = (self.case_states.last_mut(), next) {
+            *state = next;
+        }
+
+        match token {
+            Token::Operator(..) => {
+                self.at_command_start = matches!(
+                    text,
+                    ";" | "\n" | "&" | "&&" | "||" | "|" | "|&" | "(" | ")" | ";;" | ";&" | ";;&"
+                );
+            }
+            Token::Word(..) => match (text, top) {
+                ("esac", Some(CaseState::Pattern)) => {
+                    self.case_states.pop();
+                }
+                // Other words in a pattern list are patterns.
+                (_, Some(CaseState::Pattern)) => (),
+                ("esac", Some(CaseState::Body)) if at_command_start => {
+                    self.case_states.pop();
+                }
+                ("case", _) if at_command_start => self.case_states.push(CaseState::AwaitingIn),
+                _ => {
+                    self.at_command_start = matches!(
+                        text,
+                        "!" | "{"
+                            | "do"
+                            | "elif"
+                            | "else"
+                            | "if"
+                            | "then"
+                            | "time"
+                            | "until"
+                            | "while"
+                    );
+                }
+            },
+        }
+    }
+
     /// Notes that `c` was read unquoted from the frame's own contents (not from anything
     /// nested in them), keeping count of the closing chars the expansion needs: an opener
     /// needs one more, and a closing char that doesn't end the expansion closes an opener.
@@ -345,6 +427,9 @@ impl ExpansionFrame {
         let Some(expansion) = self.expansion else {
             return;
         };
+        if self.in_case_pattern() && matches!(c, '(' | ')') {
+            return;
+        }
         if expansion.opening_char() == Some(c) {
             self.closers_needed += 1;
         } else if expansion.closing_char() == c {
@@ -926,6 +1011,7 @@ impl<'a, R: ?Sized + std::io::BufRead> Tokenizer<'a, R> {
             expansion: Some(expansion),
             depth,
             closers_needed: expansion.closers_after_opening(),
+            at_command_start: true,
             ..ExpansionFrame::default()
         };
 
@@ -976,7 +1062,14 @@ impl<'a, R: ?Sized + std::io::BufRead> Tokenizer<'a, R> {
                     return Ok(());
                 }
                 TokenEndReason::EndOfInput => return Err(expansion.unterminated_error()),
-                _ => (),
+                TokenEndReason::HereDocumentBodyStart
+                | TokenEndReason::HereDocumentBodyEnd
+                | TokenEndReason::HereDocumentEndTag => (),
+                _ => {
+                    if let Some(token) = &result.token {
+                        self.cross_state.frame.note_token(token);
+                    }
+                }
             }
 
             append_expansion_token(state, &mut bodies, &result);
@@ -1319,6 +1412,7 @@ impl<'a, R: ?Sized + std::io::BufRead> Tokenizer<'a, R> {
                 && !state.in_operator()
                 && closing_char == Some(c)
                 && self.cross_state.frame.closers_needed == 1
+                && !self.cross_state.frame.in_case_pattern()
             {
                 let reason = if state.started_token() {
                     TokenEndReason::Other
@@ -2445,6 +2539,37 @@ HERE2
             tokenize_str("$("),
             Err(TokenizerError::UnterminatedExpansion)
         );
+    }
+
+    #[test]
+    fn command_substitution_body_skips_case_pattern_parens() -> Result<()> {
+        let options = TokenizerOptions::default();
+        let body = |s| command_substitution_body(s, &options);
+        assert_eq!(
+            body("case x in x) echo y;; esac) rest")?,
+            "case x in x) echo y;; esac"
+        );
+        assert_eq!(
+            body("case x in (x) echo y;; *) :;; esac) rest")?,
+            "case x in (x) echo y;; *) :;; esac"
+        );
+        // Arms ended by `;&`, `;;&` and by `esac` alone; extglob and quoted parens in patterns.
+        assert_eq!(
+            body("case x in a|b) (:);& @(x|y)) :;;& \")\") : ; esac; echo z) rest")?,
+            "case x in a|b) (:);& @(x|y)) :;;& \")\") : ; esac; echo z"
+        );
+        // Nested `case`s, and a `case` inside a nested substitution.
+        assert_eq!(
+            body("case x in x) case y in y) :;; esac;; esac) rest")?,
+            "case x in x) case y in y) :;; esac;; esac"
+        );
+        assert_eq!(
+            body("echo $(case x in x) :;; esac) a) rest")?,
+            "echo $(case x in x) :;; esac) a"
+        );
+        // Words that are only `case` and `in` outside command position open nothing.
+        assert_eq!(body("echo case in x) rest")?, "echo case in x");
+        Ok(())
     }
 
     #[test]
