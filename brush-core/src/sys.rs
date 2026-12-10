@@ -48,3 +48,20 @@ pub use platform::terminal;
 pub(crate) use platform::users;
 
 pub use platform::PlatformError;
+
+#[cfg(windows)]
+pub(crate) use windows::fd_pipes::map_fd_args;
+
+/// Elsewhere than on Windows, a process takes the shell's descriptors as they are,
+/// and its `/dev/fd/N` arguments name them.
+#[cfg(not(windows))]
+#[allow(
+    clippy::unnecessary_wraps,
+    clippy::needless_pass_by_ref_mut,
+    reason = "matches the signature of the Windows version, which maps and can fail"
+)]
+pub(crate) const fn map_fd_args(
+    _request: &mut crate::processes::LaunchRequest,
+) -> std::io::Result<Option<()>> {
+    Ok(None)
+}
