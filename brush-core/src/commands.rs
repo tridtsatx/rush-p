@@ -738,8 +738,14 @@ pub(crate) fn execute_external_command(
         request.args.join(" ")
     );
 
+    // Where a program can't open `/dev/fd/N`, process substitutions reach it otherwise.
+    let fd_pipes = sys::map_fd_args(&mut request)?;
+
     match context.shell.process_launcher().spawn(request) {
-        Ok(child) => Ok(ExecutionSpawnResult::StartedProcess(child)),
+        Ok(child) => Ok(ExecutionSpawnResult::StartedProcess(match fd_pipes {
+            Some(fd_pipes) => child.keep_until_exit(fd_pipes),
+            None => child,
+        })),
         Err(spawn_err) => {
             if context.shell.options().interactive {
                 sys::terminal::move_self_to_foreground()?;

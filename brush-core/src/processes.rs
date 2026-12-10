@@ -59,6 +59,28 @@ impl ChildProcess {
         self
     }
 
+    /// Keeps `value` until the process has exited, or until the shell drops the
+    /// process: for what must last as long as the process does.
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - What to keep.
+    #[must_use]
+    pub(crate) fn keep_until_exit(self, value: impl Send + 'static) -> Self {
+        let exited = self
+            .exec_future
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self {
+            exec_future: std::sync::Mutex::new(Box::pin(async move {
+                let result = exited.await;
+                drop(value);
+                result
+            })),
+            ..self
+        }
+    }
+
     /// Returns the process's ID, if it's a native process of the shell's.
     pub const fn pid(&self) -> Option<sys::process::ProcessId> {
         self.pid
