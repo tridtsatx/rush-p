@@ -3,6 +3,8 @@ use uucore::format;
 
 use brush_core::{Error, ErrorKind, ExecutionResult, builtins, escape, expansion};
 
+mod numeric;
+
 /// Format a string.
 #[derive(winnow_args::Args)]
 #[arg(disable_help_flag, disable_version_flag, disable_help_subcommand)]
@@ -40,15 +42,21 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for PrintfCommand {
             return Ok(ExecutionResult::new(2));
         }
 
-        // uucore reports an argument that isn't a number (`%d abc`) on stderr
-        // and in its exit code, then formats it as 0 and carries on; the
-        // exit code is how we return 1 for it, as bash does.
+        // An argument that isn't a number (`%d abc`) is reported on the shell's stderr, is formatted
+        // as bash does, and makes the exit status 1. What the check of the arguments can't foresee
+        // is still reported by uucore itself, in its exit code.
         uucore::error::set_exit_code(0);
 
+        let all_numbers_valid;
         if let Some(variable_name) = self.output_variables.last() {
             // Format to a u8 vector.
             let mut result: Vec<u8> = vec![];
-            format(self.format_and_args.as_slice(), &mut result)?;
+            all_numbers_valid = format(
+                self.format_and_args.as_slice(),
+                &mut result,
+                &context.command_name,
+                context.stderr(),
+            )?;
 
             // Convert to a string.
             let result_str = String::from_utf8(result).map_err(|_| {
@@ -64,12 +72,17 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for PrintfCommand {
             )
             .await?;
         } else {
-            format(self.format_and_args.as_slice(), context.stdout())?;
+            all_numbers_valid = format(
+                self.format_and_args.as_slice(),
+                context.stdout(),
+                &context.command_name,
+                context.stderr(),
+            )?;
             context.stdout().flush()?;
         }
 
         Ok(ExecutionResult::new(u8::from(
-            uucore::error::get_exit_code() != 0,
+            !all_numbers_valid || uucore::error::get_exit_code() != 0,
         )))
     }
 }
@@ -90,10 +103,17 @@ fn valid_output_variable(name: &str, options: &brush_parser::ParserOptions) -> b
     }
 }
 
-fn format(format_and_args: &[String], writer: impl Write) -> Result<(), brush_core::Error> {
+/// Formats to `writer`. Numbers that aren't valid are reported to `stderr`, prefixed with
+/// `command_name`, before anything is written; returns whether there were none.
+fn format(
+    format_and_args: &[String],
+    writer: impl Write,
+    command_name: &str,
+    stderr: impl Write,
+) -> Result<bool, brush_core::Error> {
     match format_and_args {
         // Handle format string with arguments using uucore
-        [fmt, args @ ..] => format_via_uucore(fmt, args.iter(), writer),
+        [fmt, args @ ..] => format_via_uucore(fmt, args.iter(), writer, command_name, stderr),
         // Handle case with no format string (we shouldn't be able to get here since parsing
         // fails when the format string is missing)
         [] => Err(ErrorKind::PrintfInvalidUsage("missing operand".into()).into()),
@@ -104,17 +124,67 @@ fn format_via_uucore(
     format_string: &str,
     args: impl Iterator<Item = impl Into<OsString>>,
     mut writer: impl Write,
-) -> Result<(), brush_core::Error> {
+    command_name: &str,
+    mut stderr: impl Write,
+) -> Result<bool, brush_core::Error> {
     // Convert string arguments to FormatArgument::Unparsed
-    let format_args: Vec<_> = args
+    let mut format_args: Vec<_> = args
         .map(|s| format::FormatArgument::Unparsed(s.into()))
         .collect();
 
     // Parse format string once.
     let format_items = parse_format_string(format_string)?;
 
+    // uucore would report a bad number on the process's stderr; settle them ourselves instead.
+    let bad_numbers = numeric::resolve_bad_numbers(&format_items, &mut format_args);
+    for bad in &bad_numbers {
+        writeln!(
+            stderr,
+            "{command_name}: {}: {}",
+            bad.arg,
+            bad.reason.message()
+        )?;
+    }
+
+    run_format(
+        &format_items,
+        &format_args,
+        |(item, backslash_quote), args| {
+            if let (format::FormatItem::Spec(format::Spec::QuotedString { position }), true) =
+                (item, *backslash_quote)
+            {
+                let arg = args.next_string(*position).to_string_lossy();
+                let quoted = quote_printf_q(&arg);
+                write!(writer, "{quoted}")?;
+                return Ok(ControlFlow::Continue(()));
+            }
+
+            item.write(&mut writer, args).map_err(|e| match e {
+                // Propagate I/O errors directly so they can be handled appropriately
+                format::FormatError::IoError(io_err) => Error::from(io_err),
+                // Wrap other format errors
+                other => Error::from(ErrorKind::PrintfInvalidUsage(std::format!(
+                    "printf formatting error: {other}"
+                ))),
+            })
+        },
+    )?;
+
+    Ok(bad_numbers.is_empty())
+}
+
+/// Runs through the format items once per batch of arguments, handing each item to `each` along
+/// with the arguments; `each` can stop the batch by returning `Break`.
+fn run_format<'a, E>(
+    format_items: &[ParsedFormatItem],
+    format_args: &'a [format::FormatArgument],
+    mut each: impl FnMut(
+        &ParsedFormatItem,
+        &mut format::FormatArguments<'a>,
+    ) -> Result<ControlFlow<()>, E>,
+) -> Result<(), E> {
     // Wrap the format arguments.
-    let mut format_args_wrapper = format::FormatArguments::new(&format_args);
+    let mut format_args_wrapper = format::FormatArguments::new(format_args);
 
     // Determine whether the format string contains any specifiers that consume arguments. If it
     // doesn't, then we must only run through it once -- even when extra arguments are provided --
@@ -128,28 +198,8 @@ fn format_via_uucore(
     // even if there's no format arguments.
     while format_args.is_empty() || !format_args_wrapper.is_exhausted() {
         // Process all format items, in order. We'll bail when we're told to stop.
-        for (item, backslash_quote) in &format_items {
-            if let (format::FormatItem::Spec(format::Spec::QuotedString { position }), true) =
-                (item, *backslash_quote)
-            {
-                let arg = format_args_wrapper.next_string(*position).to_string_lossy();
-                let quoted = quote_printf_q(&arg);
-                write!(writer, "{quoted}")?;
-                continue;
-            }
-
-            let control_flow = item
-                .write(&mut writer, &mut format_args_wrapper)
-                .map_err(|e| match e {
-                    // Propagate I/O errors directly so they can be handled appropriately
-                    format::FormatError::IoError(io_err) => Error::from(io_err),
-                    // Wrap other format errors
-                    other => Error::from(ErrorKind::PrintfInvalidUsage(std::format!(
-                        "printf formatting error: {other}"
-                    ))),
-                })?;
-
-            if control_flow == ControlFlow::Break(()) {
+        for item in format_items {
+            if each(item, &mut format_args_wrapper)? == ControlFlow::Break(()) {
                 break;
             }
         }
@@ -226,10 +276,36 @@ mod tests {
         format_string: &str,
         args: impl Iterator<Item = impl Into<OsString>>,
     ) -> Result<String> {
-        let mut result = vec![];
-        format_via_uucore(format_string, args, &mut result)?;
+        Ok(sprintf_reporting(format_string, args)?.0)
+    }
 
-        Ok(String::from_utf8(result)?)
+    /// Output, what was reported on stderr, and whether every number was valid.
+    fn sprintf_reporting(
+        format_string: &str,
+        args: impl Iterator<Item = impl Into<OsString>>,
+    ) -> Result<(String, String, bool)> {
+        let mut result = vec![];
+        let mut stderr = vec![];
+        let valid = format_via_uucore(format_string, args, &mut result, "printf", &mut stderr)?;
+
+        Ok((
+            String::from_utf8(result)?,
+            String::from_utf8(stderr)?,
+            valid,
+        ))
+    }
+
+    fn assert_reports(
+        format_string: &str,
+        args: &[&str],
+        expected_output: &str,
+        expected_stderr: &str,
+    ) -> Result<()> {
+        let (output, stderr, valid) = sprintf_reporting(format_string, args.iter())?;
+        assert_eq!(output, expected_output);
+        assert_eq!(stderr, expected_stderr);
+        assert_eq!(valid, expected_stderr.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -255,5 +331,136 @@ mod tests {
         assert_eq!(sprintf_via_uucore("%s|", ["x", "y"].iter())?, "x|y|");
 
         Ok(())
+    }
+
+    #[test]
+    fn test_numbers_that_are_valid_are_left_alone() -> Result<()> {
+        assert_reports(
+            "%d|%u|%x|%f\n",
+            &["-5", "7", "0x1f", "2.5"],
+            "-5|7|1f|2.500000\n",
+            "",
+        )?;
+        assert_reports("%d %d %d\n", &[" 5", "010", "+3"], "5 8 3\n", "")?;
+        assert_reports("%u\n", &["-1"], "18446744073709551615\n", "")?;
+        assert_reports("%s|%c|%b\n", &["abc", "xyz", "a\\tb"], "abc|x|a\tb\n", "")
+    }
+
+    #[test]
+    fn test_invalid_number() -> Result<()> {
+        assert_reports(
+            "%d|%s|%.1f\n",
+            &["x", "y", "z"],
+            "0|y|0.0\n",
+            "printf: x: invalid number\nprintf: z: invalid number\n",
+        )?;
+        assert_reports(
+            "%x %u %o\n",
+            &["x", "y", "z"],
+            "0 0 0\n",
+            "printf: x: invalid number\nprintf: y: invalid number\nprintf: z: invalid number\n",
+        )?;
+        assert_reports("%d\n", &[""], "0\n", "printf: : invalid number\n")
+    }
+
+    #[test]
+    fn test_partial_number() -> Result<()> {
+        assert_reports(
+            "%d\n",
+            &["12abc"],
+            "12\n",
+            "printf: 12abc: invalid number\n",
+        )?;
+        assert_reports("%d\n", &["1.5"], "1\n", "printf: 1.5: invalid number\n")?;
+        assert_reports("%i\n", &["5 "], "5\n", "printf: 5 : invalid number\n")
+    }
+
+    #[test]
+    fn test_number_out_of_range() -> Result<()> {
+        assert_reports(
+            "%d\n",
+            &["99999999999999999999"],
+            "9223372036854775807\n",
+            "printf: 99999999999999999999: Numerical result out of range\n",
+        )?;
+        assert_reports(
+            "%d\n",
+            &["-99999999999999999999"],
+            "-9223372036854775808\n",
+            "printf: -99999999999999999999: Numerical result out of range\n",
+        )?;
+        assert_reports(
+            "%u\n",
+            &["18446744073709551616"],
+            "18446744073709551615\n",
+            "printf: 18446744073709551616: Numerical result out of range\n",
+        )
+    }
+
+    #[test]
+    fn test_character_constants() -> Result<()> {
+        assert_reports("%d %d\n", &["'A", "\"A"], "65 65\n", "")?;
+        // What follows the character is ignored, silently.
+        assert_reports("%d\n", &["'AB"], "65\n", "")?;
+        assert_reports("%d\n", &["'"], "0\n", "")?;
+        assert_reports("%f\n", &["'A"], "65.000000\n", "")
+    }
+
+    #[test]
+    fn test_conversions_that_read_no_number() -> Result<()> {
+        assert_reports("%c|%s|%b|%q\n", &["x", "y", "z", "w"], "x|y|z|w\n", "")?;
+        assert_reports("%s\n", &["12abc", "x"], "12abc\nx\n", "")
+    }
+
+    #[test]
+    fn test_star_width_and_precision() -> Result<()> {
+        assert_reports("%*d|\n", &["x", "5"], "5|\n", "printf: x: invalid number\n")?;
+        assert_reports(
+            "%.*f|\n",
+            &["x", "3.14"],
+            "3|\n",
+            "printf: x: invalid number\n",
+        )?;
+        assert_reports("%*d|\n", &["4", "5"], "   5|\n", "")?;
+        // The value after a width that is fine is checked too.
+        assert_reports(
+            "%*d|\n",
+            &["4", "z"],
+            "   0|\n",
+            "printf: z: invalid number\n",
+        )?;
+        // A string isn't a number, but its width is.
+        assert_reports(
+            "%*s|\n",
+            &["w", "str"],
+            "str|\n",
+            "printf: w: invalid number\n",
+        )
+    }
+
+    #[test]
+    fn test_invalid_numbers_across_batches() -> Result<()> {
+        assert_reports(
+            "%d %s\n",
+            &["1", "x", "y", "z"],
+            "1 x\n0 z\n",
+            "printf: y: invalid number\n",
+        )?;
+        assert_reports(
+            "%d\n",
+            &["1", "x", "3", "y"],
+            "1\n0\n3\n0\n",
+            "printf: x: invalid number\nprintf: y: invalid number\n",
+        )
+    }
+
+    #[test]
+    fn test_positional_invalid_number() -> Result<()> {
+        assert_reports(
+            "%2$d %1$d\n",
+            &["x", "7"],
+            "7 0\n",
+            "printf: x: invalid number\n",
+        )
     }
 }
