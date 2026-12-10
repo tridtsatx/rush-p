@@ -218,7 +218,7 @@ cases:
   # Sent by another program, so that it reaches the shell through the kernel; nothing is ever
   # written to the FIFO, so the read ends only if the signal ends it.
   - name: "A signal that ends the shell ends a mapfile waiting for input"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): a signal doesn't interrupt a blocked read
     timeout_in_seconds: 5
     stdin: |
       mkfifo p; exec 3<>p

@@ -281,6 +281,8 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
         // Add in any open files provided.
         shell.open_files.update_from(options.fds.into_iter());
 
+        shell.signals.set_interactive(shell.options.interactive);
+
         // If requested, seed parameters from environment.
         if !options.do_not_inherit_env {
             wellknownvars::inherit_env_vars(&mut shell)?;

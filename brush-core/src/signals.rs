@@ -1,8 +1,9 @@
 //! Signals sent to a shell, which it receives here rather than from the operating system.
 //!
 //! They come from `kill` naming the shell's own `$$` or `$BASHPID`, or a background job,
-//! and from a host passing on what reaches its process (Windows' console Ctrl events). The
-//! top-level shell is known by its process ID. A subshell runs in the same process, so it
+//! and from a host passing on what reaches its process: Windows' console Ctrl events, or
+//! the system's signals ([`SignalTarget::receive_process_signals`]). The top-level shell is
+//! known by its process ID. A subshell runs in the same process, so it
 //! gets a pseudo process ID: an odd number above Linux's highest PID, never a real process's
 //! on Linux (PIDs end at 2^22) or Windows (PIDs are multiples of 4).
 //!
@@ -13,7 +14,8 @@
 //! * ignored (`trap '' SIG`): nothing;
 //! * neither: its default. Most end the shell with status 128+n: at its next check, or at
 //!   once if it is waiting, and its `EXIT` trap still runs. A few (`CHLD`, `WINCH`, ...)
-//!   do nothing. The stop signals are refused: an in-process shell cannot be stopped.
+//!   do nothing, nor do `INT`, `QUIT` and `TERM` to an interactive shell. The stop signals
+//!   are refused: an in-process shell cannot be stopped.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -71,6 +73,16 @@ fn bit(signal: sys::signal::Signal) -> u64 {
         .unwrap_or(0)
 }
 
+/// What the process does with the system's signals, once a shell takes them in
+/// ([`SignalTarget::receive_process_signals`]).
+#[derive(Default)]
+struct ProcessSignals {
+    /// Passed on to the shell: once listened for, a signal stays so for the process's life.
+    forwarded: u64,
+    /// Ignored by the process, and by the programs it starts.
+    ignored: u64,
+}
+
 #[derive(Default)]
 struct State {
     /// Trapped signals received and not yet acted on.
@@ -97,6 +109,12 @@ pub struct SignalTarget {
     /// The shell this one is a subshell of: `kill $$` in a subshell reaches it.
     parent: Option<Arc<Self>>,
     state: Mutex<State>,
+    /// An interactive shell's: `INT`, `QUIT` and `TERM` don't end it.
+    interactive: AtomicBool,
+    /// Whether the shell has an `EXIT` trap, for [`Self::receive_process_signals`].
+    exit_trapped: AtomicBool,
+    /// Once the shell takes in the process's signals: what the process does with them.
+    process: Mutex<Option<ProcessSignals>>,
     /// Whether there is anything to act on: checked after every pipeline, without a lock.
     news: AtomicBool,
     notify: tokio::sync::Notify,
@@ -110,6 +128,9 @@ impl SignalTarget {
             started_pid: Mutex::new(None),
             parent,
             state: Mutex::new(state),
+            interactive: AtomicBool::new(false),
+            exit_trapped: AtomicBool::new(false),
+            process: Mutex::new(None),
             news: AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
         })
@@ -158,8 +179,13 @@ impl SignalTarget {
         *lock(&self.started_pid)
     }
 
-    /// Records what the shell does with `signal`.
-    pub(crate) fn set_disposition(&self, signal: sys::signal::Signal, disposition: Disposition) {
+    /// Records what the shell does with `signal`; the process follows, once the shell takes
+    /// in its signals.
+    pub(crate) fn set_disposition(
+        self: &Arc<Self>,
+        signal: sys::signal::Signal,
+        disposition: Disposition,
+    ) {
         let bit = bit(signal);
         let mut state = lock(&self.state);
         state.trapped &= !bit;
@@ -169,6 +195,96 @@ impl SignalTarget {
             Disposition::Trapped => state.trapped |= bit,
             Disposition::Ignored => state.ignored |= bit,
         }
+        drop(state);
+        self.follow_in_process(signal, disposition);
+    }
+
+    /// Marks the shell as interactive or not: an interactive one outlives `INT`, `QUIT` and
+    /// `TERM` that it doesn't trap, as bash does.
+    pub(crate) fn set_interactive(&self, interactive: bool) {
+        self.interactive.store(interactive, Ordering::Relaxed);
+    }
+
+    /// Makes the signals the process receives from the system reach this shell as its
+    /// dispositions call for, as they reach bash: a trapped one runs its trap, an ignored
+    /// one is ignored by the process and the programs it starts, and one whose trap is reset
+    /// acts as its default here. One the shell never traps or ignores keeps the system's
+    /// default. For the top-level shell of a shell program; a host that embeds the shell
+    /// passes on what it chooses through [`Self::send`] instead. Nothing on Windows, which
+    /// has no signals.
+    pub fn receive_process_signals(self: &Arc<Self>) {
+        *lock(&self.process) = Some(ProcessSignals::default());
+        if self.exit_trapped.load(Ordering::Relaxed) {
+            self.follow_exit_trap();
+        }
+        let state = lock(&self.state);
+        let (trapped, ignored) = (state.trapped, state.ignored);
+        drop(state);
+        for (set, disposition) in [
+            (trapped, Disposition::Trapped),
+            (ignored, Disposition::Ignored),
+        ] {
+            for number in (0..64).filter(|n| set & (1u64 << n) != 0) {
+                if let Ok(signal) = sys::signal::Signal::try_from(number) {
+                    self.follow_in_process(signal, disposition);
+                }
+            }
+        }
+    }
+
+    /// Listens for the signals that end the shell, once it has an `EXIT` trap, if it takes in
+    /// the process's signals: bash runs the trap as one of them ends it (`HUP`, `TERM`,
+    /// `USR1`, ...), where the system's default would end the process without it.
+    pub(crate) fn follow_exit_trap(self: &Arc<Self>) {
+        self.exit_trapped.store(true, Ordering::Relaxed);
+        let mut guard = lock(&self.process);
+        if let Some(process) = guard.as_mut() {
+            for &signal in sys::signal::ENDING_SIGNALS {
+                let bit = bit(signal);
+                if (process.forwarded | process.ignored) & bit == 0
+                    && sys::signal::forward(signal, Arc::downgrade(self))
+                {
+                    process.forwarded |= bit;
+                }
+            }
+        }
+        drop(guard);
+    }
+
+    /// Has the process treat `signal` as `disposition` says, if the shell takes in the
+    /// process's signals: listened for once trapped, ignored by the process while ignored
+    /// and not listened for, the system's default again once reset unless listened for.
+    fn follow_in_process(self: &Arc<Self>, signal: sys::signal::Signal, disposition: Disposition) {
+        let mut guard = lock(&self.process);
+        let Some(process) = guard.as_mut() else {
+            return;
+        };
+        let bit = bit(signal);
+        match disposition {
+            Disposition::Trapped => {
+                if process.forwarded & bit == 0 {
+                    if process.ignored & bit != 0 && sys::signal::set_ignored(signal, false) {
+                        process.ignored &= !bit;
+                    }
+                    if sys::signal::forward(signal, Arc::downgrade(self)) {
+                        process.forwarded |= bit;
+                    }
+                }
+            }
+            Disposition::Ignored => {
+                if (process.forwarded | process.ignored) & bit == 0
+                    && sys::signal::set_ignored(signal, true)
+                {
+                    process.ignored |= bit;
+                }
+            }
+            Disposition::Default => {
+                if process.ignored & bit != 0 && sys::signal::set_ignored(signal, false) {
+                    process.ignored &= !bit;
+                }
+            }
+        }
+        drop(guard);
     }
 
     /// Sends `signal` to the shell. A stop signal is refused: there is no stopping a shell
@@ -190,6 +306,14 @@ impl SignalTarget {
                         "stopping a shell that runs in-process",
                     )
                     .into());
+                }
+                // An interactive shell outlives these, as bash does (INT just cancels the
+                // line being edited); by their numbers, the same on every system.
+                DefaultAction::Terminate
+                    if self.interactive.load(Ordering::Relaxed)
+                        && matches!(signal as i32, 2 | 3 | 15) =>
+                {
+                    return Ok(());
                 }
                 DefaultAction::Terminate => {
                     state.fatal.get_or_insert(signal);
@@ -236,7 +360,6 @@ impl SignalTarget {
     /// way out. Returns if no signal ended the shell, where signals are only emulated
     /// (Windows), or if the signal's default action doesn't end the process.
     pub fn end_process_as_killed(&self) {
-        #[cfg(unix)]
         if let Some(signal) = self.ended_by() {
             sys::signal::die_by(signal);
         }
@@ -326,9 +449,16 @@ impl SignalTarget {
     }
 }
 
-/// Runs `body`, a shell's commands, until they end or a signal ends the shell (`target`'s):
-/// then at once, at the await `body` waits at, with status 128+n.
-pub(crate) async fn until_ended(
+/// Runs `body`, a shell's commands, until they end or a signal ends the shell.
+///
+/// A signal that ends the shell (`target`'s) ends `body` at once, at the await it waits at,
+/// with status 128+n. A program it waits for is left running, as bash leaves one.
+///
+/// # Arguments
+///
+/// * `target` - Where the shell's signals arrive ([`crate::Shell::signals`]).
+/// * `body` - The commands.
+pub async fn until_ended(
     target: &SignalTarget,
     body: impl Future<Output = Result<crate::ExecutionResult, error::Error>>,
 ) -> Result<crate::ExecutionResult, error::Error> {

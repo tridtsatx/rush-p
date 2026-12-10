@@ -118,6 +118,12 @@ impl From<ExecutionWaitResult> for ExecutionResult {
 impl From<std::process::Output> for ExecutionResult {
     fn from(output: std::process::Output) -> Self {
         if let Some(code) = output.status.code() {
+            // A console program that Ctrl-C or Ctrl-Break ended (`STATUS_CONTROL_C_EXIT`) ended
+            // as SIGINT ends one elsewhere: 130, as MSYS's bash reports it.
+            #[cfg(windows)] // ast-grep-ignore: platform-cfg-outside-sys
+            if code.cast_unsigned() == 0xC000_013A {
+                return Self::new(130);
+            }
             #[expect(clippy::cast_sign_loss)]
             return Self::new((code & 0xFF) as u8);
         }

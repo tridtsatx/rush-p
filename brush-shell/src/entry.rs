@@ -293,6 +293,8 @@ async fn run_async(
     // *not* run any code in the shell yet. We'll delay loading profiles and such until after
     // we've set up everything else (in `run_in_shell`).
     let shell: BrushShell = instantiate_shell(&args, cli_args).await?;
+    // The process's signals reach the shell's traps, as they reach bash's.
+    shell.signals().receive_process_signals();
     let shell = Arc::new(Mutex::new(shell));
 
     // Run with the selected input backend. Each branch instantiates the concrete

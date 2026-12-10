@@ -302,7 +302,10 @@ impl<'a, IB: InputBackend, SE: brush_core::ShellExtensions> InteractiveShell<'a,
         // Execute the command.
         let params = shell.default_exec_params();
         let source_info = brush_core::SourceInfo::from("main");
-        let result = match shell.run_string(read_result, &source_info, &params).await {
+        // A signal that ends the shell ends it at once, even while a program runs.
+        let signals = shell.signals().clone();
+        let run = shell.run_string(read_result, &source_info, &params);
+        let result = match brush_core::signals::until_ended(&signals, run).await {
             Ok(result) => Ok(InteractiveExecutionResult::Executed(result)),
             Err(e) => Ok(InteractiveExecutionResult::Failed(e)),
         };

@@ -8,7 +8,6 @@ cases:
   # When traps run
   #
   - name: "trap runs once for signals that arrive while a program runs"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo got' USR1
       sh -c 'kill -USR1 $PPID; kill -USR1 $PPID; kill -USR1 $PPID; echo child-done'
@@ -22,7 +21,7 @@ cases:
       echo done
 
   - name: "trap runs again for its signal arriving during the trap"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): a signal that arrives while its own trap runs is dropped
     stdin: |
       n=0
       trap 'n=$((n + 1)); echo "in $n"; [ "$n" -lt 3 ] && kill -USR1 $$; echo "out $n"' USR1
@@ -35,12 +34,11 @@ cases:
   # brush nests a signal's trap 8 deep, and runs the rest in turn at the eighth level. (One
   # line, so that the shell doesn't reach a safe point before reading the next.)
   - name: "trap runs again for its signal, nested many deep"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): a signal that arrives while its own trap runs is dropped
     stdin: |
       n=0; trap 'n=$((n + 1)); [ $n -lt 20 ] && kill -USR1 $$' USR1; kill -USR1 $$; echo "n=$n"
 
   - name: "trapped signal interrupts wait"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo got' USR1
       sleep 3 &
@@ -59,7 +57,7 @@ cases:
       echo "read=$? x=$x"
 
   - name: "trapped signal interrupts read in POSIX mode"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): a signal doesn't interrupt a blocked read
     stdin: |
       set -o posix
       trap 'echo got' USR1
@@ -96,14 +94,13 @@ cases:
 
   # Sent from outside, through the kernel; it doesn't wait for the program to end.
   - name: "SIGTERM ends a shell waiting for a program at once"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap '[ -e late ] && echo late || echo early' EXIT
       sh -c 'kill -TERM $PPID; sleep 0.5; : > late'
       echo after
 
   - name: "SIGTERM ends a shell blocked in read"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): a signal doesn't interrupt a blocked read
     stdin: |
       trap 'echo "x=[$x]"' EXIT
       exec 3< <(sleep 1; echo line)
@@ -129,7 +126,7 @@ cases:
   # what `head` and the pipe can hold between them, so that only the first write succeeds,
   # however soon `head` exits.
   - name: "SIGPIPE from a builtin's write runs the stage's PIPE trap"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): a builtin's failed write raises no SIGPIPE
     stdin: |
       { trap 'echo t >> log' PIPE; i=0; while [ "$i" -lt 3 ]; do printf '%0262144d\n' 0; echo "printf=$?" >> log; i=$((i + 1)); done; } 2>/dev/null | head -n 1 > /dev/null
       echo "status=${PIPESTATUS[0]}"
@@ -137,7 +134,7 @@ cases:
 
   # As above.
   - name: "trap '' PIPE leaves a builtin's write failing"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): a builtin's failed write raises no SIGPIPE
     stdin: |
       trap '' PIPE
       { i=0; while [ "$i" -lt 3 ]; do printf '%0262144d\n' 0; echo "printf=$?" >> log; i=$((i + 1)); done; } 2>/dev/null | head -n 1 > /dev/null
@@ -152,7 +149,7 @@ cases:
 
   # The inner shell starts with SIGUSR1 ignored, as programs of a shell that ignores it do.
   - name: "a signal ignored when a non-interactive shell started can't be trapped"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): a signal ignored on entry can still be trapped
     stdin: |
       trap '' USR1
       "$BASH" -c 'trap "echo trapped" USR1; trap -p USR1; trap - USR1; kill -USR1 $$; echo after'
@@ -182,21 +179,19 @@ cases:
       echo "after=$?"
 
   - name: "SIGINT a program died of ends the shell"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): the shell doesn't act on the SIGINT its program died of
     stdin: |
       trap 'echo exit-trap' EXIT
       sh -c 'kill -INT $PPID; kill -INT $$'
       echo "after=$?"
 
   - name: "INT trap runs though the program handled SIGINT"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo int-trap' INT
       sh -c 'trap "" INT; sleep 0.1; kill -INT $PPID; echo child-done'
       echo "after=$?"
 
   - name: "INT trap runs when the program died of SIGINT"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo int-trap' INT
       sh -c 'kill -INT $PPID; kill -INT $$'
@@ -238,7 +233,6 @@ cases:
 
   # Another program sends it, so it reaches the shell through the kernel.
   - name: "a signal sent to the shell's process isn't its command substitution's"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo trapped' USR2
       x=$(/bin/kill -USR2 $$; echo sub)
@@ -284,7 +278,7 @@ cases:
   # A stage runs on a thread of its own, and the kernel may run the process's handler on
   # another, after `kill` returns.
   - name: "kill 0 in a pipeline stage ends the stage at once"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): kill 0 (the process group) isn't emulated
     ignore_stderr: true # bash may report the death of `cat`, which the signal reaches too, or not
     stdin: |
       trap 'echo T' USR1
@@ -305,7 +299,6 @@ cases:
         echo "status=${PIPESTATUS[*]}"
 
   - name: "SIGTERM ends an interactive shell's subshell, though the shell ignores it"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     ignore_stderr: true # bash also reports the subshell's death; that's job reporting
     args:
       - "-i"
@@ -357,7 +350,6 @@ cases:
 
   # Another program sends it to the shell alone, while it waits for the pipeline's last stage.
   - name: "a signal sent to the shell alone leaves its pipeline stages running"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     stdin: |
       trap 'echo T' USR2
       ( sleep 0.2; /bin/kill -USR2 $$ ) &
@@ -383,7 +375,7 @@ cases:
   # SIGCHLD traps
   #
   - name: "CHLD trap runs for each program that ends"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): CHLD isn't raised as a child ends
     stdin: |
       trap 'echo chld' CHLD
       /bin/true
@@ -391,7 +383,7 @@ cases:
       echo done
 
   - name: "CHLD trap runs for each background job that ends"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): CHLD isn't raised as a child ends
     stdin: |
       trap 'echo chld' CHLD
       sleep 0.1 &
@@ -400,7 +392,7 @@ cases:
       echo done
 
   - name: "CHLD trap runs for each background job that ends, with job control"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): CHLD isn't raised as a child ends
     stdin: |
       set -m
       trap 'echo chld' CHLD
@@ -410,7 +402,7 @@ cases:
       echo done
 
   - name: "CHLD trap interrupts wait in POSIX mode"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): CHLD isn't raised as a child ends
     stdin: |
       set -o posix
       trap 'echo chld' CHLD
@@ -420,7 +412,7 @@ cases:
       echo "wait=$?"
 
   - name: "CHLD trap runs for each subshell and command substitution"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): CHLD isn't raised as a child ends
     stdin: |
       trap 'echo chld' CHLD
       (true)
@@ -433,7 +425,6 @@ cases:
   # Dispositions programs inherit (read from /proc, so Linux only)
   #
   - name: "programs inherit the signals the shell ignores"
-    known_failure: true # TODO(signals): programs inherit dispositions from the process
     incompatible_platforms: ["macos"]
     stdin: |
       show() {
@@ -490,7 +481,7 @@ cases:
   # Default actions, interactive
   #
   - name: "SIGINT breaks out of a loop to the prompt"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): SIGINT doesn't interrupt a running loop in an interactive shell
     pty: true
     ignore_stdout: true # pty transcripts differ in echo and escape-sequence details
     ignore_whitespace: true
@@ -558,7 +549,6 @@ cases:
       #send:Ctrl+D
 
   - name: "an interactive shell ignores SIGTERM and SIGQUIT"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
     pty: true
     ignore_stdout: true
     ignore_whitespace: true
@@ -574,7 +564,7 @@ cases:
   # The loop is bounded, and the shell ends after it, so that a shell that goes on with the
   # loop fails at once rather than when the harness gives up waiting.
   - name: "Ctrl+C ends a loop running a program"
-    known_failure: true # TODO(signals): signals aren't delivered to the shell
+    known_failure: true # TODO(signals): SIGINT doesn't interrupt a running loop in an interactive shell
     pty: true
     ignore_stdout: true
     ignore_whitespace: true

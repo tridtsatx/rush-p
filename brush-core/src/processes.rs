@@ -81,6 +81,28 @@ impl ChildProcess {
         }
     }
 
+    /// Passes the process's result through `map` once it has exited: for a launcher that
+    /// knows more about how the process ended than its status says (e.g., which signal it
+    /// was asked to end for). `map` is dropped with the process if the shell drops it first.
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - Takes the result the process's status gives, and returns the one to report.
+    #[must_use]
+    pub fn map_result(
+        self,
+        map: impl FnOnce(ExecutionResult) -> ExecutionResult + Send + 'static,
+    ) -> Self {
+        let exited = self
+            .exec_future
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self {
+            exec_future: std::sync::Mutex::new(Box::pin(async move { exited.await.map(map) })),
+            ..self
+        }
+    }
+
     /// Returns the process's ID, if it's a native process of the shell's.
     pub const fn pid(&self) -> Option<sys::process::ProcessId> {
         self.pid

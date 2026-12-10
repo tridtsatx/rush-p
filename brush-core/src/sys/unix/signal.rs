@@ -119,6 +119,63 @@ pub(crate) fn chld_signal_listener() -> Result<tokio::signal::unix::Signal, erro
 
 pub use tokio::signal::ctrl_c as await_ctrl_c;
 
+/// Passes every `signal` the process receives on to `target`, as long as the target is
+/// there. `false` if the signal cannot be listened for (outside a runtime, or one the
+/// system keeps for itself), and for `SIGCHLD`: every program here is a child of the one
+/// process, subshells' included, so the system's says nothing about which shell's child
+/// ended.
+pub(crate) fn forward(
+    signal: Signal,
+    target: std::sync::Weak<crate::signals::SignalTarget>,
+) -> bool {
+    if signal == Signal::SIGCHLD {
+        return false;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    let kind = tokio::signal::unix::SignalKind::from_raw(signal as i32);
+    let Ok(mut arrivals) = tokio::signal::unix::signal(kind) else {
+        return false;
+    };
+    runtime.spawn(async move {
+        while arrivals.recv().await.is_some() {
+            let Some(target) = target.upgrade() else {
+                break;
+            };
+            // A stop signal is refused: the process goes on, as an in-process shell must.
+            let _ = target.send(signal);
+        }
+    });
+    true
+}
+
+/// The signals that end a shell whose `EXIT` trap bash still runs as they do: listened for
+/// once a shell that takes in the process's signals has one.
+pub(crate) const ENDING_SIGNALS: &[Signal] = &[
+    Signal::SIGHUP,
+    Signal::SIGTERM,
+    Signal::SIGUSR1,
+    Signal::SIGUSR2,
+    Signal::SIGALRM,
+];
+
+/// Makes the process ignore `signal`, as the programs it starts then do too, or take the
+/// signal's default action again. `false` if it cannot: `SIGCHLD` is never ignored, which
+/// would lose the statuses of the shell's children.
+pub(crate) fn set_ignored(signal: Signal, ignored: bool) -> bool {
+    if signal == Signal::SIGCHLD {
+        return false;
+    }
+    let handler = if ignored {
+        nix::sys::signal::SigHandler::SigIgn
+    } else {
+        nix::sys::signal::SigHandler::SigDfl
+    };
+    // SAFETY: ignoring a signal or restoring its default action installs no handler.
+    unsafe { nix::sys::signal::signal(signal, handler) }.is_ok()
+}
+
 /// Ends this process by `signal` with the signal's default action, so that its parent sees
 /// the signal. Returns if that action doesn't end the process.
 pub(crate) fn die_by(signal: Signal) {

@@ -1,7 +1,9 @@
-//! Signals on Windows, which has none of its own: the names and numbers a script uses
-//! (Linux's), so that `trap`, `kill -l` and `kill -s` know them. Delivering one is the
-//! shell's own business (see [`crate::signals`]) or its host's
-//! ([`crate::extensions::ProcessSignaler`]); there is nothing to send them with here.
+//! Signals on Windows, which has none of its own.
+//!
+//! The names and numbers a script uses are Linux's, so that `trap`, `kill -l` and
+//! `kill -s` know them. Delivering one is the shell's own business (see
+//! [`crate::signals`]) or its host's ([`crate::extensions::ProcessSignaler`]); there is
+//! nothing to send them with here.
 
 // Everything but the signals themselves is the stubs': nothing can be sent with them.
 pub(crate) use crate::sys::stubs::signal::*;
@@ -138,3 +140,23 @@ pub(crate) const fn default_action(signal: Signal) -> DefaultAction {
 pub(crate) const fn is_uncatchable(signal: Signal) -> bool {
     matches!(signal, Signal::SIGKILL | Signal::SIGSTOP)
 }
+
+/// Passes the signals the process receives on to a shell: Windows has none to pass (a host
+/// passes on its console's Ctrl events itself).
+pub(crate) fn forward(
+    _signal: Signal,
+    _target: std::sync::Weak<crate::signals::SignalTarget>,
+) -> bool {
+    false
+}
+
+/// The signals listened for once a shell has an `EXIT` trap: Windows has none.
+pub(crate) const ENDING_SIGNALS: &[Signal] = &[];
+
+/// Makes the process ignore a signal: Windows has none to ignore.
+pub(crate) const fn set_ignored(_signal: Signal, _ignored: bool) -> bool {
+    false
+}
+
+/// Ends the process by a signal: Windows has none, so the shell's status (128+n) stands.
+pub(crate) const fn die_by(_signal: Signal) {}

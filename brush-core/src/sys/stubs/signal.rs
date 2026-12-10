@@ -120,6 +120,31 @@ pub(crate) fn poll_for_stopped_child(_pid: sys::process::ProcessId) -> Result<bo
     Ok(false)
 }
 
+/// Passes the signals the process receives on to a shell: there are none here.
+#[allow(dead_code, reason = "unused where the platform has its own signals")]
+pub(crate) fn forward(
+    signal: Signal,
+    _target: std::sync::Weak<crate::signals::SignalTarget>,
+) -> bool {
+    match signal {}
+}
+
+/// The signals listened for once a shell has an `EXIT` trap: there are none here.
+#[allow(dead_code, reason = "unused where the platform has its own signals")]
+pub(crate) const ENDING_SIGNALS: &[Signal] = &[];
+
+/// Makes the process ignore a signal: there are none here.
+#[allow(dead_code, reason = "unused where the platform has its own signals")]
+pub(crate) const fn set_ignored(signal: Signal, _ignored: bool) -> bool {
+    match signal {}
+}
+
+/// Ends the process by a signal: there are none here.
+#[allow(dead_code, reason = "unused where the platform has its own signals")]
+pub(crate) const fn die_by(signal: Signal) {
+    match signal {}
+}
+
 /// What a signal does to a shell that neither traps nor ignores it.
 #[allow(dead_code, reason = "unused where the platform has its own signals")]
 pub(crate) const fn default_action(signal: Signal) -> crate::signals::DefaultAction {

@@ -121,7 +121,6 @@ fn set_umask(value: ModeT) -> Result<(), brush_core::Error> {
 }
 
 #[cfg(windows)]
-#[expect(clippy::unnecessary_wraps)]
 fn set_umask(value: ModeT) -> Result<(), brush_core::Error> {
     if value > 0o777 {
         return Err(ErrorKind::InvalidUmask.into());

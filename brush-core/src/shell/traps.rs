@@ -70,13 +70,17 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// * `command` - The command to run.
     /// * `source_info` - Where the trap was set.
     pub fn set_trap(&mut self, signal: TrapSignal, command: String, source_info: SourceInfo) {
-        if let TrapSignal::Signal(signal) = signal {
-            let disposition = if command.is_empty() {
-                Disposition::Ignored
-            } else {
-                Disposition::Trapped
-            };
-            self.signals.set_disposition(signal, disposition);
+        match signal {
+            TrapSignal::Signal(signal) => {
+                let disposition = if command.is_empty() {
+                    Disposition::Ignored
+                } else {
+                    Disposition::Trapped
+                };
+                self.signals.set_disposition(signal, disposition);
+            }
+            TrapSignal::Exit => self.signals.follow_exit_trap(),
+            TrapSignal::Debug | TrapSignal::Err | TrapSignal::Return => {}
         }
         self.traps.register_handler(signal, command, source_info);
     }
