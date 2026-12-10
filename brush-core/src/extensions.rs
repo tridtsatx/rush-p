@@ -258,7 +258,7 @@ impl Device {
     /// Opens the device, to be written (every device then discards what it gets) or
     /// read. Reading an endless one goes through a pipe that a thread keeps full until
     /// the last reader closes it; the thread blocks while nobody reads.
-    pub(crate) fn open(self, for_writing: bool) -> Result<openfiles::OpenFile, std::io::Error> {
+    pub fn open(self, for_writing: bool) -> Result<openfiles::OpenFile, std::io::Error> {
         if for_writing || self == Self::Null {
             return sys::fs::open_null().map_err(std::io::Error::other);
         }
