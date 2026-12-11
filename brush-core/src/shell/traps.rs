@@ -5,6 +5,9 @@ use crate::{
     ExecutionParameters, ExecutionResult, ProcessGroupPolicy, SourceInfo, error, traps::TrapSignal,
 };
 
+/// How deep a signal's trap runs inside itself at most (see `Shell::act_on_signals`).
+const MAX_SIGNAL_TRAP_NESTING: usize = 8;
+
 impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// Runs any exit steps for the shell.
     ///
@@ -115,7 +118,13 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
             if let Some(signal) = self.signals.take_fatal() {
                 return Ok(Some(signals::killed_by(signal)));
             }
-            let Some(signal) = self.signals.take_pending() else {
+            // A signal's trap runs inside itself when the signal arrives again, as bash's
+            // does, but [`MAX_SIGNAL_TRAP_NESTING`] deep at most: one arriving deeper stays
+            // pending until a handler at that depth ends, and then runs at that depth.
+            let call_stack = &self.call_stack;
+            let Some(signal) = self.signals.take_pending(|signal| {
+                call_stack.trap_signal_depth(TrapSignal::Signal(signal)) < MAX_SIGNAL_TRAP_NESTING
+            }) else {
                 return Ok(None);
             };
             let result =
@@ -152,8 +161,11 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     ) -> Result<ExecutionResult, error::Error> {
         // Per-signal self-recursion guard: don't re-enter a trap that is
         // already being handled. Different traps *can* fire from each
-        // other's handlers (e.g. ERR inside EXIT, EXIT inside ERR).
-        if self.call_stack().is_trap_signal_active(signal) {
+        // other's handlers (e.g. ERR inside EXIT, EXIT inside ERR). A signal's trap may run
+        // inside itself (see `act_on_signals`).
+        if !matches!(signal, TrapSignal::Signal(_))
+            && self.call_stack().is_trap_signal_active(signal)
+        {
             return Ok(ExecutionResult::success());
         }
 

@@ -365,16 +365,28 @@ impl SignalTarget {
         }
     }
 
-    /// Takes the lowest-numbered trapped signal that has arrived, if any.
-    pub(crate) fn take_pending(&self) -> Option<sys::signal::Signal> {
+    /// Takes the lowest-numbered trapped signal that has arrived and that `ready` accepts,
+    /// if any; one it refuses stays pending.
+    pub(crate) fn take_pending(
+        &self,
+        ready: impl Fn(sys::signal::Signal) -> bool,
+    ) -> Option<sys::signal::Signal> {
         let mut state = lock(&self.state);
         let mut found = None;
-        while state.pending != 0 && found.is_none() {
-            let number = state.pending.trailing_zeros();
-            state.pending &= !(1u64 << number);
-            found = i32::try_from(number)
+        let mut left = state.pending;
+        while left != 0 && found.is_none() {
+            let number = left.trailing_zeros();
+            left &= !(1u64 << number);
+            match i32::try_from(number)
                 .ok()
-                .and_then(|n| sys::signal::Signal::try_from(n).ok());
+                .and_then(|n| sys::signal::Signal::try_from(n).ok())
+            {
+                Some(signal) if !ready(signal) => {}
+                signal => {
+                    state.pending &= !(1u64 << number);
+                    found = signal;
+                }
+            }
         }
         self.update_news(&state);
         drop(state);
@@ -495,7 +507,7 @@ mod tests {
         target.send(signal("SIGTERM")).unwrap();
         assert!(target.has_news());
         assert_eq!(target.take_fatal(), None);
-        assert_eq!(target.take_pending(), Some(signal("SIGTERM")));
+        assert_eq!(target.take_pending(|_| true), Some(signal("SIGTERM")));
         assert!(!target.has_news());
     }
 

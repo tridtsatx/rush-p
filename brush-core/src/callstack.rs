@@ -3,7 +3,7 @@
 use crate::{functions, traps};
 use std::{
     borrow::Cow,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::Arc,
 };
 
@@ -287,7 +287,10 @@ pub struct CallStack {
     frames: VecDeque<Frame>,
     func_call_depth: usize,
     script_source_depth: usize,
-    active_trap_signals: HashSet<traps::TrapSignal>,
+    /// How deep each trap's handler is nested now (a signal's trap can run inside itself).
+    /// Not saved: a running handler's state isn't the shell's to keep.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    active_trap_signals: HashMap<traps::TrapSignal, usize>,
     trap_delivery_suppress_count: usize,
 }
 
@@ -398,8 +401,13 @@ impl CallStack {
             self.script_source_depth = self.script_source_depth.saturating_sub(1);
         }
 
-        if let FrameType::TrapHandler(signal) = &frame.frame_type {
-            self.active_trap_signals.remove(signal);
+        if let FrameType::TrapHandler(signal) = &frame.frame_type
+            && let Some(depth) = self.active_trap_signals.get_mut(signal)
+        {
+            *depth -= 1;
+            if *depth == 0 {
+                self.active_trap_signals.remove(signal);
+            }
         }
 
         Some(frame)
@@ -496,7 +504,7 @@ impl CallStack {
             entry: None,   // TODO(source-info): fill this out
         });
 
-        self.active_trap_signals.insert(signal);
+        *self.active_trap_signals.entry(signal).or_default() += 1;
     }
 
     /// Pushes a new eval frame onto the stack.
@@ -605,7 +613,12 @@ impl CallStack {
     /// Returns whether the given trap signal is currently being handled
     /// (i.e., there is an active frame on the stack for this signal).
     pub fn is_trap_signal_active(&self, signal: traps::TrapSignal) -> bool {
-        self.active_trap_signals.contains(&signal)
+        self.active_trap_signals.contains_key(&signal)
+    }
+
+    /// Returns how many handlers of the given trap are running, one inside the other.
+    pub fn trap_signal_depth(&self, signal: traps::TrapSignal) -> usize {
+        self.active_trap_signals.get(&signal).copied().unwrap_or(0)
     }
 
     /// Clears the set of active trap signals. This should be called when
