@@ -70,6 +70,7 @@ pub(crate) fn map_fd_args(request: &mut LaunchRequest) -> std::io::Result<Option
                 | OpenFile::Stdout(_)
                 | OpenFile::Stderr(_)
                 | OpenFile::File(_)
+                | OpenFile::Output(_)
                 | OpenFile::Stream(_),
             )
             | None => continue,

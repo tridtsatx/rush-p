@@ -59,6 +59,27 @@ impl ChildProcess {
         self
     }
 
+    /// Finish forwarding the child's output before the next command can write.
+    pub(crate) fn with_output_drains(self, drains: Vec<crate::openfiles::OutputDrain>) -> Self {
+        if drains.is_empty() {
+            return self;
+        }
+        let exited = self
+            .exec_future
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self {
+            exec_future: std::sync::Mutex::new(Box::pin(async move {
+                let result = exited.await;
+                for drain in drains {
+                    drain.finish().await?;
+                }
+                result
+            })),
+            ..self
+        }
+    }
+
     /// Keeps `value` until the process has exited, or until the shell drops the
     /// process: for what must last as long as the process does.
     ///

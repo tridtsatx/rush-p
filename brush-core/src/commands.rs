@@ -793,11 +793,17 @@ pub(crate) fn execute_external_command(
 
     // Where a program can't open `/dev/fd/N`, process substitutions reach it otherwise.
     let fd_pipes = sys::map_fd_args(&mut request)?;
+    let drains = request
+        .open_files
+        .pipe_outputs(context.shell.task_spawner())?;
 
     match context.shell.process_launcher().spawn(request) {
         Ok(child) => {
             // A background job's command started a program: `$!` is its.
-            let child = context.shell.signals().track_program(child);
+            let child = context
+                .shell
+                .signals()
+                .track_program(child.with_output_drains(drains));
             context.shell.report_start(child.pid());
             let child = if let Some(signal) =
                 sys::signal::CHILD_SIGNAL.map(traps::TrapSignal::Signal)

@@ -72,6 +72,7 @@ pub(crate) fn stdio_for(file: openfiles::OpenFile) -> std::io::Result<std::proce
         openfiles::OpenFile::PipeWriter(w) => Ok(w.try_clone()?.into()),
         // A custom stream has no handle to give a process.
         openfiles::OpenFile::Stream(_) => Ok(Stdio::null()),
+        openfiles::OpenFile::Output(_) => Err(std::io::ErrorKind::Unsupported.into()),
     }
 }
 

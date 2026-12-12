@@ -8,6 +8,10 @@ use crate::ShellFd;
 use crate::error;
 use crate::sys;
 
+mod sinks;
+pub(crate) use sinks::OutputDrain;
+pub use sinks::OutputSink;
+
 /// A trait representing a stream that can be read from and written to.
 /// This is used for custom stream implementations in `OpenFile`.
 ///
@@ -56,6 +60,8 @@ pub enum OpenFile {
     PipeWriter(Arc<std::io::PipeWriter>),
     /// A custom stream.
     Stream(Box<dyn Stream>),
+    /// An embedding host's output, bounded separately for each command.
+    Output(Box<OutputSink>),
 }
 
 #[cfg(feature = "serde")]
@@ -72,6 +78,7 @@ impl serde::Serialize for OpenFile {
             Self::PipeReader(_) => serializer.serialize_str("pipe_reader"),
             Self::PipeWriter(_) => serializer.serialize_str("pipe_writer"),
             Self::Stream(_) => serializer.serialize_str("stream"),
+            Self::Output(sink) => sink.file.serialize(serializer),
         }
     }
 }
@@ -115,6 +122,7 @@ impl Clone for OpenFile {
             Self::PipeReader(r) => Self::PipeReader(Arc::clone(r)),
             Self::PipeWriter(w) => Self::PipeWriter(Arc::clone(w)),
             Self::Stream(s) => Self::Stream(s.clone_box()),
+            Self::Output(sink) => Self::Output(sink.clone()),
         }
     }
 }
@@ -129,6 +137,7 @@ impl std::fmt::Display for OpenFile {
             Self::PipeReader(_) => write!(f, "pipe reader"),
             Self::PipeWriter(_) => write!(f, "pipe writer"),
             Self::Stream(_) => write!(f, "stream"),
+            Self::Output(sink) => sink.file.fmt(f),
         }
     }
 }
@@ -148,6 +157,7 @@ impl OpenFile {
             Self::PipeReader(r) => Ok(r.as_fd().try_clone_to_owned()?),
             Self::PipeWriter(w) => Ok(w.as_fd().try_clone_to_owned()?),
             Self::Stream(s) => s.try_clone_to_owned(),
+            Self::Output(_) => Err(error::ErrorKind::CannotConvertToNativeFd.into()),
         }
     }
 
@@ -168,6 +178,7 @@ impl OpenFile {
             Self::PipeReader(r) => Ok(r.as_fd()),
             Self::PipeWriter(w) => Ok(w.as_fd()),
             Self::Stream(s) => s.try_borrow_as_fd(),
+            Self::Output(_) => Err(error::ErrorKind::CannotConvertToNativeFd.into()),
         }
     }
 
@@ -175,6 +186,7 @@ impl OpenFile {
         match self {
             Self::Stdin(_) | Self::Stdout(_) | Self::Stderr(_) => false,
             Self::File(file) => file.metadata().is_ok_and(|m| m.is_dir()),
+            Self::Output(sink) => sink.file.is_dir(),
             Self::PipeReader(_) | Self::PipeWriter(_) | Self::Stream(_) => false,
         }
     }
@@ -186,6 +198,7 @@ impl OpenFile {
             Self::Stdout(f) => f.is_terminal(),
             Self::Stderr(f) => f.is_terminal(),
             Self::File(f) => f.is_terminal(),
+            Self::Output(sink) => sink.file.is_terminal(),
             Self::PipeReader(_) | Self::PipeWriter(_) | Self::Stream(_) => false,
         }
     }
@@ -248,6 +261,7 @@ impl std::io::Read for OpenFile {
                 error::ErrorKind::OpenFileNotReadable("pipe writer"),
             )),
             Self::Stream(s) => s.read(buf),
+            Self::Output(sink) => sink.file.read(buf),
         }
     }
 }
@@ -267,6 +281,7 @@ impl std::io::Write for OpenFile {
                 )),
                 Self::PipeWriter(writer) => writer.as_ref().write(buf),
                 Self::Stream(s) => s.write(buf),
+                Self::Output(sink) => sink.write(buf),
             },
             |&written| written < buf.len(),
         )
@@ -281,6 +296,7 @@ impl std::io::Write for OpenFile {
             Self::PipeReader(_) => Ok(()),
             Self::PipeWriter(writer) => writer.as_ref().flush(),
             Self::Stream(s) => sys::signal::without_sigpipe(|| s.flush(), |()| false),
+            Self::Output(sink) => sink.flush(),
         }
     }
 }

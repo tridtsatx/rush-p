@@ -15,6 +15,18 @@ impl<SE: extensions::ShellExtensions, S: shell_builder::IsComplete> ShellBuilder
     /// Returns a new shell instance created with the options provided. Runs any
     /// configuration loading as well.
     pub async fn build(self) -> Result<Shell<SE>, error::Error> {
+        self.build_inner(None).await
+    }
+
+    /// Like [`Self::build`], limiting each simple command to `bytes` on each
+    /// original output stream. Excess bytes are drained, with a single marker
+    /// outside the budget. Aliases share a budget; redirects to files, pipes
+    /// and command substitutions are unaffected.
+    pub async fn build_with_output_limit(self, bytes: usize) -> Result<Shell<SE>, error::Error> {
+        self.build_inner(Some(bytes)).await
+    }
+
+    async fn build_inner(self, limit: Option<usize>) -> Result<Shell<SE>, error::Error> {
         let mut options = self.build_settings();
 
         let profile = std::mem::take(&mut options.profile);
@@ -22,6 +34,9 @@ impl<SE: extensions::ShellExtensions, S: shell_builder::IsComplete> ShellBuilder
 
         // Construct the shell.
         let mut shell = Shell::new(options)?;
+        if let Some(bytes) = limit {
+            shell.open_files.limit_output(bytes);
+        }
 
         // Load profiles/configuration (and then history), unless skipped. Callers that skip
         // both are expected to call `load_config` themselves before needing history.

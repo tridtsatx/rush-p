@@ -35,6 +35,7 @@ pub fn poll_for_input(file: &OpenFile, timeout: Duration) -> std::io::Result<boo
         OpenFile::Stdout(_)
         | OpenFile::Stderr(_)
         | OpenFile::PipeWriter(_)
+        | OpenFile::Output(_)
         | OpenFile::Stream(_) => return Ok(true),
     };
 
