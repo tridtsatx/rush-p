@@ -1,5 +1,72 @@
 name: "Builtins: wait"
 cases:
+  - name: "process substitution status survives foreground completion and repeated waits"
+    min_oracle_version: "5.0"
+    stdin: |
+      cat <(echo ok; exit 5)
+      pid=$!
+      jobs
+      wait "$pid"
+      echo "first: $?"
+      wait "$pid"
+      echo "again: $?"
+      wait
+      wait "$pid" 2>/dev/null
+      echo "cleared: $?"
+
+  - name: "wait without operands waits only for the process substitution still in dollar bang"
+    min_oracle_version: "5.0"
+    timeout_in_seconds: 5
+    stdin: |
+      exec 3> >(read -r line; exit 7)
+      older=$!
+      : <(exit 4)
+      latest=$!
+      wait
+      echo "waited"
+      wait "$latest" 2>/dev/null
+      echo "cleared: $?"
+      echo release >&3
+      exec 3>&-
+      wait "$older"
+      echo "older: $?"
+
+  - name: "a background job replaces the process substitution considered by wait"
+    min_oracle_version: "5.0"
+    timeout_in_seconds: 5
+    stdin: |
+      exec 3> >(read -r line; exit 7)
+      substitution=$!
+      (exit 4) &
+      wait
+      echo "waited"
+      echo release >&3
+      exec 3>&-
+      wait "$substitution"
+      echo "substitution: $?"
+
+  - name: "wait -n -p selects a named process substitution and retains its status"
+    min_oracle_version: "5.1"
+    timeout_in_seconds: 5
+    stdin: |
+      exec 3> >(read -r line; exit 6)
+      pid=$!
+      echo release >&3
+      exec 3>&-
+      wait -n -p who "$pid"
+      status=$?
+      echo "status: $status"
+      [ "$who" = "$pid" ] && echo selected
+      wait "$pid"
+      echo "again: $?"
+
+  - name: "wait for process substitution completion includes its EXIT trap"
+    min_oracle_version: "5.0"
+    stdin: |
+      echo hi > >(trap 'echo exit; exit 9' EXIT; while read -r line; do echo "$line"; done; exit 5)
+      wait "$!"
+      echo "status: $?"
+
   - name: "wait for specific failed PID"
     stdin: |
       (exit 5) &

@@ -136,7 +136,13 @@ async fn invoke<SE: extensions::ShellExtensions, B: Builtin<SE>>(
     let builtin = match B::parse(Invocation::new(&name, args)) {
         Ok(builtin) => builtin,
         Err(usage) if usage.is_help() => {
-            let _ = writeln!(context.stdout(), "{usage}");
+            // Help always returns 2, even if the write failed, but still raises PIPE.
+            if let Err(error) = writeln!(context.stdout(), "{usage}")
+                && error.kind() == std::io::ErrorKind::BrokenPipe
+                && let Some(signal) = crate::sys::signal::PIPE_SIGNAL
+            {
+                context.shell.signals().send(signal)?;
+            }
             return Ok(results::ExecutionExitCode::InvalidUsage.into());
         }
         // Reported as any error is, with status 2.

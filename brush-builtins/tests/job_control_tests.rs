@@ -110,8 +110,11 @@ async fn run(dir: &Path, script: &str) -> Result<(u8, String)> {
 async fn signals_and_jobs() -> Result<()> {
     traps_run_for_the_shells_own_signals().await?;
     a_signal_ends_a_subshell_with_its_exit_trap().await?;
+    a_broken_pipe_obeys_the_producers_disposition().await?;
     an_untrapped_signal_ends_the_shell_after_its_exit_trap().await?;
     background_jobs_have_pids_to_wait_for_and_kill().await?;
+    a_signal_can_reenter_its_own_trap().await?;
+    process_substitutions_are_waitable_but_not_jobs().await?;
     wait_n_and_jobs().await?;
     foreign_processes_go_to_the_hosts_signaler().await?;
     group_sends_stay_inside_the_embedded_shell().await?;
@@ -135,6 +138,43 @@ async fn traps_run_for_the_shells_own_signals() -> Result<()> {
     Ok(())
 }
 
+async fn a_signal_can_reenter_its_own_trap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let script = r"
+        exec > out
+        n=0
+        trap 'n=$((n + 1)); echo in$n; [ $n -lt 3 ] && kill -USR1 $$; echo out$n' USR1
+        kill -USR1 $$
+    ";
+    let (status, out) = run(dir.path(), script).await?;
+    assert_eq!(status, 0);
+    assert_eq!(out, "in1\nin2\nin3\nout3\nout3\nout3\n");
+    Ok(())
+}
+
+async fn process_substitutions_are_waitable_but_not_jobs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let script = r"
+        exec > out
+        echo data > >(while read -r line; do echo got:$line; done; exit 7)
+        pid=$!
+        jobs -p
+        wait $pid; echo consumer=$?
+        read -r line < <(echo reply; exit 5)
+        [ $pid != $! ] && echo $line
+        wait $!; echo producer=$?
+        echo last > >(read -r line; echo got:$line; exit 9)
+        wait; echo all=$?
+    ";
+    let (status, out) = run(dir.path(), script).await?;
+    assert_eq!(status, 0);
+    assert_eq!(
+        out,
+        "got:data\nconsumer=7\nreply\nproducer=5\ngot:last\nall=0\n"
+    );
+    Ok(())
+}
+
 async fn a_signal_ends_a_subshell_with_its_exit_trap() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let script = r"
@@ -146,6 +186,40 @@ async fn a_signal_ends_a_subshell_with_its_exit_trap() -> Result<()> {
     let (status, out) = run(dir.path(), script).await?;
     assert_eq!(status, 0);
     assert_eq!(out, "cleanup\nrc=143\nown-pid\nparent\nafter\nparent\n");
+    Ok(())
+}
+
+async fn a_broken_pipe_obeys_the_producers_disposition() -> Result<()> {
+    for (disposition, expected) in [
+        ("", "write=0\nstages=141 0\n"),
+        ("trap '' PIPE;", "write=0\nwrite=1\nwrite=1\nstages=0 0\n"),
+        (
+            "trap 'echo trap=$? >&3' PIPE;",
+            "write=0\ntrap=1\nwrite=1\ntrap=1\nwrite=1\nstages=0 0\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        // A builtin reader avoids relying on external programs on Windows.
+        let script = format!(
+            r"
+                exec > out 3>&1
+                trap 'echo parent-pipe' PIPE
+                {{
+                    {disposition}
+                    i=0
+                    while [ $i -lt 3 ]; do
+                        printf '%0262144d\n' 0
+                        echo write=$? >&3
+                        i=$((i + 1))
+                    done
+                }} 2>/dev/null | {{ read -r line; }}
+                echo stages=${{PIPESTATUS[*]}}
+            "
+        );
+        let (status, out) = run(dir.path(), &script).await?;
+        assert_eq!(status, 0, "{out}");
+        assert_eq!(out, expected);
+    }
     Ok(())
 }
 

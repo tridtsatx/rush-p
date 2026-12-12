@@ -488,26 +488,44 @@ cases:
   #
   # Subshell trap inheritance in process substitution
   #
-  - name: "process substitution inherits signal trap"
-    known_failure: true # TODO: process substitution trap inheritance
+  - name: "process substitution resets inherited signal traps"
     stdin: |
       trap 'echo "[int]"' INT
       cat <(trap -p INT)
 
   - name: "process substitution output trap inheritance"
-    skip: true # TODO: process substitution trap inheritance / inconsistent across distros
+    min_oracle_version: "5.0"
     stdin: |
       trap 'echo "[int]"' INT
       echo "data" > >(trap -p INT; cat > /dev/null)
-      # Give time for the process substitution to complete
+      wait
+
+  - name: "process substitutions preserve ignored signals but reset EXIT traps"
+    min_oracle_version: "5.0"
+    stdin: |
+      trap '' INT USR1 EXIT
+      cat <(trap -p INT USR1 EXIT)
+      echo data > >(trap -p INT USR1 EXIT; while read -r line; do :; done)
       wait
 
   - name: "process substitution can set own EXIT trap"
-    known_failure: true # TODO: EXIT trap in process substitution
     stdin: |
       trap 'echo "[parent exit]"' EXIT
       cat <(trap 'echo "[sub exit]"' EXIT; echo "inside")
       echo "after"
+
+  - name: "process substitution completion reports CHLD once including after repeated waits"
+    min_oracle_version: "5.0"
+    stdin: |
+      count=0
+      trap 'count=$((count + 1))' CHLD
+      echo hi > >(while read -r line; do :; done; exit 5)
+      pid=$!
+      wait "$pid"
+      echo "status: $?"
+      wait "$pid"
+      echo "again: $?"
+      echo "children: $count"
 
   #
   # Subshell trap inheritance in background jobs

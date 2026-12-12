@@ -857,15 +857,28 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
     // operand: where errexit is suppressed); a failed assignment or `.` still is.
     let posix_special = builtin.is_special() && context.shell.options().posix_mode;
     let status_tested = context.params.suppress_errexit;
+    let ExecutionContext {
+        shell,
+        command_name,
+        params,
+    } = context;
+    let builtin_context = ExecutionContext::new(&mut *shell, command_name, params);
 
-    match builtin.execute(context, args).await {
+    match builtin.execute(builtin_context, args).await {
         Ok(result) => Ok(result),
         Err(e) => {
-            // Broken pipe errors should silently return the appropriate exit code
-            if let Some(io_err) = e.as_io_error() {
-                if io_err.kind() == std::io::ErrorKind::BrokenPipe {
-                    return Ok(ExecutionExitCode::from(io_err).into());
+            if e.as_io_error()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+            {
+                let Some(signal) = sys::signal::PIPE_SIGNAL else {
+                    return Ok(ExecutionExitCode::BrokenPipe.into());
+                };
+                shell.signals().send(signal)?;
+                if let Some(signal) = shell.signals().take_fatal() {
+                    return Ok(crate::signals::killed_by(signal));
                 }
+                // A trapped or ignored PIPE is a failed write, not a fatal builtin error.
+                return Err(e);
             }
 
             let excused = status_tested && matches!(e.kind(), ErrorKind::InvalidUsage(_));

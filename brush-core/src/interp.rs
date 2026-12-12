@@ -1429,8 +1429,14 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                     }
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_command) => {
-                    let (installed_fd_num, substitution_file) = setup_process_substitution(
-                        &context.shell,
+                    let Some(installed_fd_num) = (1..=63).rev().find(|fd| {
+                        !params.open_files.contains_fd(*fd)
+                            && !context.shell.open_files().contains_fd(*fd)
+                    }) else {
+                        return error::unimp("no available file descriptors");
+                    };
+                    let substitution_file = setup_process_substitution(
+                        &mut context.shell,
                         &params,
                         kind,
                         subshell_command,
@@ -2162,20 +2168,19 @@ pub(crate) async fn setup_redirect(
                         | ast::IoFileRedirectKind::Append
                         | ast::IoFileRedirectKind::ReadAndWrite
                         | ast::IoFileRedirectKind::Clobber => {
-                            let (substitution_fd, substitution_file) = setup_process_substitution(
+                            let substitution_file = setup_process_substitution(
                                 shell,
                                 params,
                                 substitution_kind,
                                 subshell_cmd,
                             )?;
 
-                            let target_file = substitution_file.clone();
-                            params.open_files.set_fd(substitution_fd, substitution_file);
-
                             let fd_num = specified_fd_num
                                 .unwrap_or_else(|| get_default_fd_for_redirect_kind(kind));
 
-                            params.open_files.set_fd(fd_num, target_file);
+                            // Only the redirected descriptor owns this end: keeping a second
+                            // one would prevent EOF after `exec N>&-`.
+                            params.open_files.set_fd(fd_num, substitution_file);
                         }
                         _ => return error::unimp("invalid process substitution"),
                     }
@@ -2296,26 +2301,37 @@ const fn get_default_fd_for_redirect_kind(kind: &ast::IoFileRedirectKind) -> She
 }
 
 fn setup_process_substitution(
-    shell: &Shell<impl extensions::ShellExtensions>,
+    shell: &mut Shell<impl extensions::ShellExtensions>,
     params: &ExecutionParameters,
     kind: &ast::ProcessSubstitutionKind,
     subshell_cmd: &ast::SubshellCommand,
-) -> Result<(ShellFd, OpenFile), error::Error> {
-    // TODO(execute): Don't execute synchronously!
-    // Execute in a subshell.
+) -> Result<OpenFile, error::Error> {
     let mut subshell = shell.clone();
+    subshell.options_mut().interactive = false;
+    // Unlike `( … )`, a process substitution doesn't display its parent's signal
+    // or EXIT traps. Ignored signals remain ignored.
+    for signal in sys::signal::Signal::iterator() {
+        let signal = traps::TrapSignal::Signal(signal);
+        if subshell
+            .traps()
+            .get_handler(signal)
+            .is_some_and(|handler| !handler.command.is_empty())
+        {
+            subshell.traps_mut().remove_handlers(signal);
+        }
+    }
     subshell
-        .signals()
-        .prepare_child(true, shell.options().enable_job_control);
+        .traps_mut()
+        .remove_handlers(traps::TrapSignal::Exit);
+    let target = subshell.signals().clone();
+    target.prepare_child(true, shell.options().enable_job_control);
+    target.register_job_shell(false);
 
-    // Set up execution parameters for the child execution.
     let mut child_params = params.clone();
     child_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
 
-    // Set up pipe so we can connect to the command.
     let (reader, writer) = sys::pipes::pipe()?;
     let (reader, writer) = (reader.into(), writer.into());
-
     let target_file = match kind {
         ast::ProcessSubstitutionKind::Read => {
             child_params.open_files.set_fd(OpenFiles::STDOUT_FD, writer);
@@ -2327,30 +2343,28 @@ fn setup_process_substitution(
         }
     };
 
-    // Asynchronously spawn off the subshell; we intentionally don't block on its
-    // completion.
     let subshell_cmd = subshell_cmd.to_owned();
     let owner = shell.signals().clone();
-    shell.task_spawner().spawn(async move {
-        // Intentionally ignore the result of the subshell command.
-        let _ = subshell_cmd
-            .list
-            .execute(&mut subshell, &child_params)
-            .await;
+    let handle = shell.task_spawner().spawn(async move {
+        let signals = subshell.signals().clone();
+        let result = crate::signals::until_ended(
+            &signals,
+            subshell_cmd.list.execute(&mut subshell, &child_params),
+        )
+        .await;
+        let result = Box::pin(subshell.finish_subshell(result, &child_params)).await;
         owner.child_completed(false);
+        Ok(subshell.end_subshell(result, || child_params.try_stderr(&subshell)))
     });
+    let job = jobs::Job::new(
+        [jobs::JobTask::Internal(handle)],
+        String::new(),
+        jobs::JobState::Running,
+    )
+    .in_shell(target);
+    shell.jobs_mut().add_process_substitution(job);
 
-    // Starting at 63 (a.k.a. 64-1)--and decrementing--look for an
-    // available fd.
-    let mut candidate_fd_num = 63;
-    while params.open_files.contains_fd(candidate_fd_num) {
-        candidate_fd_num -= 1;
-        if candidate_fd_num == 0 {
-            return error::unimp("no available file descriptors");
-        }
-    }
-
-    Ok((candidate_fd_num, target_file))
+    Ok(target_file)
 }
 
 fn setup_open_file_with_contents(contents: &str) -> Result<OpenFile, error::Error> {

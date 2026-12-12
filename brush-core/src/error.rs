@@ -403,12 +403,8 @@ impl From<&ErrorKind> for results::ExecutionExitCode {
 }
 
 impl From<&std::io::Error> for results::ExecutionExitCode {
-    fn from(io_err: &std::io::Error) -> Self {
-        if io_err.kind() == std::io::ErrorKind::BrokenPipe {
-            Self::BrokenPipe
-        } else {
-            Self::GeneralError
-        }
+    fn from(_io_err: &std::io::Error) -> Self {
+        Self::GeneralError
     }
 }
 

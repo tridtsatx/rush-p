@@ -85,6 +85,9 @@ signals! {
 /// The signal raised when one of the shell's children exits.
 pub const CHILD_SIGNAL: Option<Signal> = Some(Signal::SIGCHLD);
 
+/// The signal raised when a builtin writes to a closed pipe.
+pub(crate) const PIPE_SIGNAL: Option<Signal> = Some(Signal::SIGPIPE);
+
 impl std::str::FromStr for Signal {
     type Err = error::Error;
 

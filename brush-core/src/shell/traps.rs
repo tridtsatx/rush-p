@@ -160,8 +160,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     ///
     /// Behavior varies by signal type:
     ///
-    /// * **Per-signal recursion guard** — each trap guards against its own self-recursion, but
-    ///   different traps *can* fire from within each other's handlers (matching bash semantics).
+    /// * **Recursion** — a signal can re-enter its own trap (see [`Self::act_on_signals`]).
+    ///   Pseudo-signals such as `ERR` and `EXIT` can trigger each other, but not themselves.
     ///
     /// * **Inheritance** — in functions and subshells, some traps are only inherited when the
     ///   corresponding shell option is enabled (e.g. `errtrace` / `set -E` for `ERR`, `functrace` /
@@ -180,10 +180,6 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         signal: TrapSignal,
         params: &ExecutionParameters,
     ) -> Result<ExecutionResult, error::Error> {
-        // Per-signal self-recursion guard: don't re-enter a trap that is
-        // already being handled. Different traps *can* fire from each
-        // other's handlers (e.g. ERR inside EXIT, EXIT inside ERR). A signal's trap may run
-        // inside itself (see `act_on_signals`).
         if !matches!(signal, TrapSignal::Signal(_))
             && self.call_stack().is_trap_signal_active(signal)
         {

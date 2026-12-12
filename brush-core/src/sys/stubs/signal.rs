@@ -12,6 +12,18 @@ pub enum Signal {}
 #[cfg(not(windows))]
 pub const CHILD_SIGNAL: Option<Signal> = None;
 
+/// No pipe signal on platforms without signals.
+#[cfg(not(windows))]
+pub(crate) const PIPE_SIGNAL: Option<Signal> = None;
+
+/// Writes have no native signal to suppress on this platform.
+pub(crate) fn without_sigpipe<T>(
+    write: impl FnOnce() -> std::io::Result<T>,
+    _short_write: impl FnOnce(&T) -> bool,
+) -> std::io::Result<T> {
+    write()
+}
+
 #[cfg_attr(windows, allow(dead_code, reason = "Windows has its own signals"))]
 impl Signal {
     /// Returns an iterator over all possible signals.

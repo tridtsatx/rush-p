@@ -254,32 +254,33 @@ impl std::io::Read for OpenFile {
 
 impl std::io::Write for OpenFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Stdin(_) => Err(std::io::Error::other(
-                error::ErrorKind::OpenFileNotWritable("stdin"),
-            )),
-            Self::Stdout(f) => f.write(buf),
-            Self::Stderr(f) => f.write(buf),
-            // The handle is shared behind an `Arc`; write through a shared reference (`&File`
-            // and `&PipeWriter` both implement `Write`).
-            Self::File(f) => f.as_ref().write(buf),
-            Self::PipeReader(_) => Err(std::io::Error::other(
-                error::ErrorKind::OpenFileNotWritable("pipe reader"),
-            )),
-            Self::PipeWriter(writer) => writer.as_ref().write(buf),
-            Self::Stream(s) => s.write(buf),
-        }
+        sys::signal::without_sigpipe(
+            || match self {
+                Self::Stdin(_) => Err(std::io::Error::other(
+                    error::ErrorKind::OpenFileNotWritable("stdin"),
+                )),
+                Self::Stdout(f) => f.write(buf),
+                Self::Stderr(f) => f.write(buf),
+                Self::File(f) => f.as_ref().write(buf),
+                Self::PipeReader(_) => Err(std::io::Error::other(
+                    error::ErrorKind::OpenFileNotWritable("pipe reader"),
+                )),
+                Self::PipeWriter(writer) => writer.as_ref().write(buf),
+                Self::Stream(s) => s.write(buf),
+            },
+            |&written| written < buf.len(),
+        )
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Stdin(_) => Ok(()),
-            Self::Stdout(f) => f.flush(),
-            Self::Stderr(f) => f.flush(),
+            Self::Stdout(f) => sys::signal::without_sigpipe(|| f.flush(), |()| false),
+            Self::Stderr(f) => sys::signal::without_sigpipe(|| f.flush(), |()| false),
             Self::File(f) => f.as_ref().flush(),
             Self::PipeReader(_) => Ok(()),
             Self::PipeWriter(writer) => writer.as_ref().flush(),
-            Self::Stream(s) => s.flush(),
+            Self::Stream(s) => sys::signal::without_sigpipe(|| s.flush(), |()| false),
         }
     }
 }

@@ -24,6 +24,9 @@ pub struct JobManager {
     /// The jobs that are currently managed by the shell.
     pub jobs: Vec<Job>,
 
+    /// Process substitutions can be waited for by PID, but aren't listed or numbered jobs.
+    process_substitutions: Vec<Job>,
+
     /// In a subshell, its parent's jobs as they were when it started: `jobs` lists them, as
     /// bash's does in `$(jobs -p)` or `jobs | wc -l`, though the subshell can't wait for them.
     pub parent_jobs: Arc<Vec<JobListing>>,
@@ -152,6 +155,54 @@ impl JobManager {
         self.jobs.last_mut().unwrap()
     }
 
+    /// Tracks a process substitution without changing the numbered jobs or their annotations.
+    pub(crate) fn add_process_substitution(&mut self, mut job: Job) {
+        // Reap on every start, including in scripts that never run `jobs` or `wait`.
+        let _ = self.poll_substitutions();
+        // Internal wait IDs count down, independently of the visible job numbers.
+        job.id = self
+            .process_substitutions
+            .last()
+            .map_or(usize::MAX, |previous| previous.id - 1);
+        self.last_background_pid = job.representative_pid();
+        self.process_substitutions.push(job);
+    }
+
+    /// The IDs eligible for `wait`: all numbered jobs, and all process substitutions for
+    /// `wait -n`, otherwise only the substitution that still supplies `$!`.
+    ///
+    /// # Arguments
+    ///
+    /// * `next` - Whether this is `wait -n`.
+    pub fn wait_candidates(&mut self, next: bool) -> Vec<usize> {
+        // Bare `wait -n` only considers substitutions still running when it starts.
+        if next {
+            let _ = self.poll_substitutions();
+        }
+        self.jobs
+            .iter()
+            .chain(
+                self.process_substitutions
+                    .iter()
+                    .filter(|job| next || job.representative_pid() == self.last_background_pid),
+            )
+            .map(|job| job.id)
+            .collect()
+    }
+
+    /// The internal wait ID of a child, including a process substitution.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - The child's process ID.
+    pub fn wait_id_by_pid(&self, pid: sys::process::ProcessId) -> Option<usize> {
+        self.jobs
+            .iter()
+            .chain(&self.process_substitutions)
+            .find(|job| job.representative_pid() == Some(pid))
+            .map(|job| job.id)
+    }
+
     /// The jobs as a subshell of this shell lists them (see [`Self::parent_jobs`]).
     #[must_use]
     pub fn for_subshell(&self) -> Self {
@@ -162,6 +213,7 @@ impl JobManager {
         };
         Self {
             jobs: Vec::new(),
+            process_substitutions: Vec::new(),
             parent_jobs,
             last_background_pid: self.last_background_pid,
             finished: std::collections::VecDeque::new(),
@@ -229,10 +281,14 @@ impl JobManager {
     ///
     /// * `id` - The job's ID.
     pub fn remove(&mut self, id: usize) -> Option<Job> {
-        let index = self.jobs.iter().position(|j| j.id == id)?;
-        let job = self.jobs.remove(index);
-        self.reannotate();
-        Some(job)
+        if let Some(index) = self.jobs.iter().position(|j| j.id == id) {
+            let job = self.jobs.remove(index);
+            self.reannotate();
+            Some(job)
+        } else {
+            let index = self.process_substitutions.iter().position(|j| j.id == id)?;
+            Some(self.process_substitutions.remove(index))
+        }
     }
 
     /// Makes the most recent job the current one and the one before it the previous one.
@@ -299,12 +355,20 @@ impl JobManager {
         }
     }
 
-    /// Waits for all managed jobs to complete.
+    /// Waits for all numbered jobs and the process substitution still supplying `$!`.
     pub async fn wait_all(&mut self) -> Result<Vec<Job>, error::Error> {
         for job in &mut self.jobs {
             // The caller wants the jobs, not their statuses: `wait` with no operands returns 0
             // whatever they were.
             let _ = job.wait().await?;
+        }
+        if let Some(index) = self
+            .process_substitutions
+            .iter()
+            .position(|job| job.representative_pid() == self.last_background_pid)
+        {
+            let _ = self.process_substitutions[index].wait().await?;
+            self.process_substitutions.remove(index);
         }
         // As bash's, it forgets every status kept for a later `wait PID` too.
         self.forget_finished();
@@ -314,6 +378,7 @@ impl JobManager {
 
     /// Discards the statuses kept for `wait PID` after a successful `wait` with no operands.
     pub fn forget_finished(&mut self) {
+        let _ = self.poll_substitutions();
         self.finished.clear();
     }
 
@@ -328,12 +393,17 @@ impl JobManager {
         ids: &[usize],
     ) -> Option<(usize, Result<ExecutionResult, error::Error>)> {
         if let &[id] = ids {
-            let job = self.jobs.iter_mut().find(|job| job.id == id)?;
+            let job = self
+                .jobs
+                .iter_mut()
+                .chain(&mut self.process_substitutions)
+                .find(|job| job.id == id)?;
             return Some((id, job.wait().await));
         }
         let waits: Vec<_> = self
             .jobs
             .iter_mut()
+            .chain(&mut self.process_substitutions)
             .filter(|job| ids.contains(&job.id))
             .map(|job| {
                 Box::pin(async move {
@@ -351,6 +421,7 @@ impl JobManager {
 
     /// Polls all managed jobs for completion.
     pub fn poll(&mut self) -> Result<Vec<JobResult>, error::Error> {
+        self.poll_substitutions()?;
         let mut results = Vec::with_capacity(self.jobs.len());
 
         let mut i = 0;
@@ -375,6 +446,22 @@ impl JobManager {
             self.reannotate();
         }
         Ok(results)
+    }
+
+    /// Reaps hidden children without reporting them as numbered jobs.
+    fn poll_substitutions(&mut self) -> Result<(), error::Error> {
+        let mut index = 0;
+        while index < self.process_substitutions.len() {
+            if let Some(result) = self.process_substitutions[index].poll_done()? {
+                let job = self.process_substitutions.remove(index);
+                if let Ok(result) = result {
+                    self.remember(job.representative_pid(), result.exit_code.into());
+                }
+            } else {
+                index += 1;
+            }
+        }
+        Ok(())
     }
 
     fn sweep_completed_jobs(&mut self) -> Vec<Job> {
@@ -793,5 +880,104 @@ impl Job {
             JobTask::External(child) => child.pgid(),
             JobTask::Internal(_) => None,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn, reason = "assertions in fallible tests")]
+mod tests {
+    use super::*;
+
+    fn completed_substitution(
+        owner: &Arc<signals::SignalTarget>,
+    ) -> (Job, sys::process::ProcessId) {
+        let target = signals::SignalTarget::for_subshell(owner);
+        let pid = target.pid();
+        let handle =
+            tasks::TaskHandle::from_future(std::future::ready(Ok(Ok(ExecutionResult::new(5)))));
+        let job = Job::new(
+            [JobTask::Internal(handle)],
+            String::new(),
+            JobState::Running,
+        )
+        .in_shell(target);
+        (job, pid)
+    }
+
+    #[test]
+    fn bare_wait_next_ignores_finished_substitutions_but_named_wait_keeps_their_status() {
+        let owner = signals::SignalTarget::for_process();
+        let mut jobs = JobManager::new();
+        let (job, pid) = completed_substitution(&owner);
+        jobs.add_process_substitution(job);
+
+        assert!(jobs.wait_id_by_pid(pid).is_some());
+        assert!(jobs.jobs.is_empty());
+        assert_eq!(jobs.wait_candidates(true), Vec::<usize>::new());
+        assert_eq!(jobs.finished_status(pid), Some(5));
+        assert_eq!(jobs.last_background_pid(), Some(pid));
+
+        jobs.forget_finished();
+        assert_eq!(jobs.finished_status(pid), None);
+    }
+
+    #[test]
+    fn starting_substitutions_reaps_old_tasks_and_bounds_retained_statuses() {
+        let owner = signals::SignalTarget::for_process();
+        let mut jobs = JobManager::new();
+        let (first, first_pid) = completed_substitution(&owner);
+        jobs.add_process_substitution(first);
+        let mut last_pid = first_pid;
+
+        for _ in 0..=FINISHED_STATUSES {
+            let (job, pid) = completed_substitution(&owner);
+            jobs.add_process_substitution(job);
+            last_pid = pid;
+        }
+
+        assert_eq!(jobs.finished_status(first_pid), None);
+        assert_eq!(jobs.wait_candidates(true), Vec::<usize>::new());
+        assert!(jobs.process_substitutions.is_empty());
+        assert_eq!(jobs.finished_status(last_pid), Some(5));
+        assert_eq!(jobs.finished.len(), FINISHED_STATUSES);
+    }
+
+    #[tokio::test]
+    async fn wait_all_only_waits_for_the_latest_substitution() -> anyhow::Result<()> {
+        let owner = signals::SignalTarget::for_process();
+        let older = signals::SignalTarget::for_subshell(&owner);
+        let older_pid = older.pid();
+        let pending = Job::new(
+            [JobTask::Internal(tasks::TaskHandle::from_future(
+                std::future::pending(),
+            ))],
+            String::new(),
+            JobState::Running,
+        )
+        .in_shell(older);
+        let mut jobs = JobManager::new();
+        jobs.add_process_substitution(pending);
+        let (latest, latest_pid) = completed_substitution(&owner);
+        jobs.add_process_substitution(latest);
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), jobs.wait_all()).await??;
+
+        assert!(jobs.wait_id_by_pid(older_pid).is_some());
+        assert_eq!(jobs.wait_id_by_pid(latest_pid), None);
+        assert_eq!(jobs.finished_status(latest_pid), None);
+        Ok(())
+    }
+
+    #[test]
+    fn wait_all_forgets_finished_substitutions_that_were_never_selected() {
+        let owner = signals::SignalTarget::for_process();
+        let mut jobs = JobManager::new();
+        let (job, pid) = completed_substitution(&owner);
+        jobs.add_process_substitution(job);
+
+        jobs.forget_finished();
+
+        assert_eq!(jobs.wait_id_by_pid(pid), None);
+        assert_eq!(jobs.finished_status(pid), None);
     }
 }

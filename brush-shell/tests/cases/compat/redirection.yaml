@@ -93,20 +93,32 @@ cases:
       cat < <(echo hi)
 
   - name: "Process substitution: output redirection"
-    skip: true # TODO(redirection): Test is flaky; needs work.
+    min_oracle_version: "5.0"
     stdin: |
       shopt -u -o posix
       echo hi > >(wc -l)
+      wait
       echo hi >> >(wc -l)
+      wait
 
   - name: "Process substitution: wait for an output consumer"
-    known_failure: true # TODO(redirection): wait doesn't wait for a process substitution, so the shell exits before the consumer prints anything
     min_oracle_version: "5.0" # bash 4.4 and earlier don't wait for process substitutions either
     stdin: |
       shopt -u -o posix
-      echo hi > >(sleep 0.5; while read -r l; do echo "out:$l"; done)
+      echo hi > >(while read -r l; do echo "out:$l"; done)
       wait
       echo "after wait"
+
+  - name: "Process substitution: closing an exec redirection gives the consumer EOF"
+    min_oracle_version: "5.0"
+    timeout_in_seconds: 5
+    stdin: |
+      exec 3> >(while read -r line; do echo "out:$line"; done; exit 7)
+      pid=$!
+      echo hi >&3
+      exec 3>&-
+      wait "$pid"
+      echo "status: $?"
 
   - name: "Process substitution: input"
     stdin: |

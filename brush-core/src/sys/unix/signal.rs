@@ -7,6 +7,84 @@ pub use nix::sys::signal::Signal;
 /// The signal raised when one of the shell's children exits.
 pub const CHILD_SIGNAL: Option<Signal> = Some(Signal::SIGCHLD);
 
+/// The signal raised when a builtin writes to a closed pipe.
+pub(crate) const PIPE_SIGNAL: Option<Signal> = Some(Signal::SIGPIPE);
+
+/// Native shell startup enables protection before any command can race a PIPE listener.
+static PROTECT_PIPE_WRITES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps a synchronous write's PIPE local to its command, not the host's signal listener.
+pub(crate) fn without_sigpipe<T>(
+    write: impl FnOnce() -> std::io::Result<T>,
+    short_write: impl FnOnce(&T) -> bool,
+) -> std::io::Result<T> {
+    use nix::sys::signal::{SigSet, SigmaskHow, pthread_sigmask};
+
+    struct RestoreMask(SigSet);
+
+    impl Drop for RestoreMask {
+        fn drop(&mut self) {
+            let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&self.0), None);
+        }
+    }
+
+    fn pipe_pending() -> std::io::Result<bool> {
+        let mut pending = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: sigpending initializes the provided signal set on success.
+        if unsafe { libc::sigpending(pending.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: sigpending succeeded and SIGPIPE is a valid signal number.
+        Ok(unsafe { libc::sigismember(pending.as_ptr(), libc::SIGPIPE) } == 1)
+    }
+
+    if !PROTECT_PIPE_WRITES.load(std::sync::atomic::Ordering::Acquire) {
+        return write();
+    }
+
+    let mut pipe = SigSet::empty();
+    pipe.add(Signal::SIGPIPE);
+    let mut previous = SigSet::empty();
+    pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&pipe), Some(&mut previous))?;
+    let _restore = RestoreMask(previous);
+    let pending = pipe_pending()?;
+    let result = write();
+    // A reader can close midway through a large write. Linux then raises PIPE
+    // but returns a byte count; only the next write reports EPIPE.
+    let broken = match &result {
+        Err(error) => error.raw_os_error() == Some(libc::EPIPE),
+        Ok(value) => short_write(value),
+    };
+    if broken && !pending {
+        // Preserve a PIPE already pending before this write (e.g. an external kill).
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let timeout = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            loop {
+                // SAFETY: the set and timeout are initialized; no siginfo is requested.
+                let waited = unsafe {
+                    libc::sigtimedwait(pipe.as_ref(), std::ptr::null_mut(), &raw const timeout)
+                };
+                match nix::errno::Errno::result(waited) {
+                    Ok(_) | Err(nix::errno::Errno::EAGAIN) => break,
+                    Err(nix::errno::Errno::EINTR) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        // Darwin lacks sigtimedwait. Only wait after a native EPIPE with PIPE pending.
+        #[cfg(target_vendor = "apple")]
+        if result.is_err() && pipe_pending()? {
+            pipe.wait()?;
+        }
+    }
+    result
+}
+
 pub(crate) fn continue_process(pid: sys::process::ProcessId) -> Result<(), error::Error> {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::SIGCONT)
         .map_err(|_errno| error::ErrorKind::FailedToSendSignal)?;
@@ -185,6 +263,7 @@ pub(crate) fn set_child_dispositions((ignored, reset): (u64, u64)) -> std::io::R
 
 /// Signals ignored before the shell installs its own listeners.
 pub(crate) fn inherited_ignored() -> u64 {
+    PROTECT_PIPE_WRITES.store(true, std::sync::atomic::Ordering::Release);
     let mut ignored = 0;
     for signal in Signal::iterator() {
         let inherited = if signal == Signal::SIGPIPE {

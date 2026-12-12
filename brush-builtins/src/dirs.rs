@@ -27,7 +27,14 @@ impl From<&DirError> for brush_core::ExecutionExitCode {
     }
 }
 
-impl brush_core::BuiltinError for DirError {}
+impl brush_core::BuiltinError for DirError {
+    fn as_io_error(&self) -> Option<&std::io::Error> {
+        match self {
+            Self::ShellError(error) => error.as_io_error(),
+            Self::DirStackEmpty | Self::NoOtherDirectory => None,
+        }
+    }
+}
 
 /// Manage the current directory stack.
 #[derive(Default, winnow_args::Args)]

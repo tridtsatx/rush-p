@@ -130,13 +130,29 @@ cases:
   # Each line is longer than a pipe holds: `head` must read all of the first before it exits,
   # and the second can't be written without a reader, so it fails however the two are timed.
   - name: "SIGPIPE from a builtin's write ends a pipeline stage"
-    known_failure: true # TODO(signals): EPIPE doesn't end the shell, as SIGPIPE ends bash
     stdin: |
+      trap 'echo unexpected-parent-PIPE' PIPE
       i=0; while [ "$i" -lt 3 ]; do printf '%065536d\n' 0; i=$((i + 1)); done | head -n 1 > /dev/null
       echo "status=${PIPESTATUS[0]}"
 
+  - name: "A short pipe write signals only the producer, not its parent"
+    stdin: |
+      trap 'echo unexpected-parent-PIPE' PIPE
+      printf '%0262144d' 0 | head -c 1 >/dev/null
+      echo "stages=${PIPESTATUS[*]}"
+
+  - name: "Builtin listings and usage propagate a closed descriptor"
+    min_oracle_version: "5.1"
+    stdin: |
+      exec 3> >(exit 0)
+      wait "$!"
+      ( pushd . >&3; echo survived ); echo "pushd=$?"
+      ( help echo >&3; echo survived ); echo "help=$?"
+      ( set --help >&3; echo survived ); echo "usage=$?"
+      trap 'echo "trap=$?"' PIPE
+      cd --help >&3; echo "help=$?"
+
   - name: "SIGPIPE from a builtin's write ends a loop writing to a pipeline"
-    skip: true # TODO(signals): hangs: the loop's failed writes don't end it
     stdin: |
       while :; do echo y; done | head -n 1
       echo "status=${PIPESTATUS[*]}"
@@ -145,7 +161,6 @@ cases:
   # what `head` and the pipe can hold between them, so that only the first write succeeds,
   # however soon `head` exits.
   - name: "SIGPIPE from a builtin's write runs the stage's PIPE trap"
-    known_failure: true # TODO(signals): a builtin's failed write raises no SIGPIPE
     stdin: |
       { trap 'echo t >> log' PIPE; i=0; while [ "$i" -lt 3 ]; do printf '%0262144d\n' 0; echo "printf=$?" >> log; i=$((i + 1)); done; } 2>/dev/null | head -n 1 > /dev/null
       echo "status=${PIPESTATUS[0]}"
@@ -153,7 +168,6 @@ cases:
 
   # As above.
   - name: "trap '' PIPE leaves a builtin's write failing"
-    known_failure: true # TODO(signals): a builtin's failed write raises no SIGPIPE
     stdin: |
       trap '' PIPE
       { i=0; while [ "$i" -lt 3 ]; do printf '%0262144d\n' 0; echo "printf=$?" >> log; i=$((i + 1)); done; } 2>/dev/null | head -n 1 > /dev/null

@@ -64,7 +64,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
                 return Ok(ExecutionResult::new(status));
             }
             let candidates: Vec<usize> = if self.ids.is_empty() {
-                context.shell.jobs().jobs.iter().map(|job| job.id).collect()
+                context.shell.jobs_mut().wait_candidates(true)
             } else {
                 named
                     .iter()
@@ -107,7 +107,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
 
         // Keep completed statuses until the entire wait succeeds: a signal can
         // interrupt it after any child, leaving its status for a later `wait PID`.
-        while let Some(id) = context.shell.jobs().jobs.first().map(|job| job.id) {
+        for id in context.shell.jobs_mut().wait_candidates(false) {
             if let ControlFlow::Break(interruption) = wait_for(&mut context, &[id], None).await? {
                 return Ok(interruption);
             }
@@ -160,7 +160,7 @@ fn find_job(
         return jobs.resolve_job_spec(operand).map(|job| job.id);
     }
     let pid = operand.parse().ok()?;
-    jobs.job_by_pid(pid).map(|job| job.id)
+    jobs.wait_id_by_pid(pid)
 }
 
 /// What an operand of `wait` names.
@@ -258,4 +258,160 @@ fn finish(
     // Take the job's status, but not its control flow: an `exit` in a background job ends
     // only that job.
     Ok(outcome.exit_code.into())
+}
+
+#[cfg(test)]
+// ast-grep-ignore: platform-cfg-outside-sys
+#[cfg(all(
+    any(unix, windows),
+    feature = "builtin.colon",
+    feature = "builtin.echo",
+    feature = "builtin.exec",
+    feature = "builtin.exit",
+    feature = "builtin.jobs",
+    feature = "builtin.read",
+    feature = "builtin.trap"
+))]
+#[allow(clippy::panic_in_result_fn, reason = "assertions in fallible tests")]
+mod tests {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use anyhow::{Context as _, Result};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn new_shell() -> Result<brush_core::Shell> {
+        Ok(brush_core::Shell::builder()
+            .profile(brush_core::ProfileLoadBehavior::Skip)
+            .rc(brush_core::RcLoadBehavior::Skip)
+            .builtins(crate::default_builtins(crate::BuiltinSet::BashMode))
+            .build()
+            .await?)
+    }
+
+    async fn run(shell: &mut brush_core::Shell, script: &str) -> Result<(u8, String)> {
+        let mut stdout = tempfile::tempfile()?;
+        let mut params = shell.default_exec_params();
+        params.set_fd(1, stdout.try_clone()?.into());
+        let result = tokio::time::timeout(
+            TIMEOUT,
+            shell.run_string(script, &brush_core::SourceInfo::default(), &params),
+        )
+        .await??;
+        stdout.rewind()?;
+        let mut output = String::new();
+        stdout.read_to_string(&mut output)?;
+        Ok((result.exit_code.into(), output))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn process_substitution_wait_status_and_eof_are_portable() -> Result<()> {
+        let mut shell = new_shell().await?;
+        let (status, output) = run(
+            &mut shell,
+            r#"
+                count=0
+                trap 'count=$((count + 1))' CHLD
+                exec 3> >(trap 'echo exit; exit 9' EXIT; while read -r line; do echo "$line"; done; exit 5)
+                pid=$!
+                jobs
+                echo hi >&3
+                exec 3>&-
+                wait "$pid"
+                echo "first:$?"
+                wait "$pid"
+                echo "again:$?"
+                echo "children:$count"
+                wait
+                wait "$pid" 2>/dev/null
+                echo "cleared:$?"
+            "#,
+        )
+        .await?;
+        assert_eq!(status, 0);
+        assert_eq!(
+            output,
+            "hi\nexit\nfirst:9\nagain:9\nchildren:1\ncleared:127\n"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_all_leaves_older_running_substitutions_alone() -> Result<()> {
+        let mut shell = new_shell().await?;
+        let (status, output) = run(
+            &mut shell,
+            r#"
+                exec 3> >(read -r line; exit 7)
+                older=$!
+                : <(exit 4)
+                latest=$!
+                wait
+                wait "$latest" 2>/dev/null
+                echo "cleared:$?"
+                echo release >&3
+                exec 3>&-
+                wait "$older"
+                echo "older:$?"
+            "#,
+        )
+        .await?;
+        assert_eq!(status, 0);
+        assert_eq!(output, "cleared:127\nolder:7\n");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_next_selects_a_running_process_substitution() -> Result<()> {
+        let mut shell = new_shell().await?;
+        let _ = run(&mut shell, "exec 3> >(read -r line; exit 6); pid=$!").await?;
+        let params = shell.default_exec_params();
+        let mut writer = params.try_fd(&shell, 3).context("substitution writer")?;
+        let mut wait = Box::pin(run(&mut shell, "wait -n -p who"));
+        std::future::poll_fn(|cx| {
+            assert!(wait.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        writer.write_all(b"release\n")?;
+        assert_eq!(wait.await?.0, 6);
+        let pid = shell.env_str("pid").context("substitution PID")?;
+        assert_eq!(shell.env_str("who"), Some(pid));
+        assert_eq!(run(&mut shell, "wait \"$pid\"").await?.0, 6);
+        assert_eq!(run(&mut shell, "wait -n -p who").await?.0, 127);
+        assert_eq!(shell.env_str("who"), None);
+        assert_eq!(run(&mut shell, "wait -n -p who \"$pid\"").await?.0, 6);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_signal_interrupts_a_process_substitution_wait_without_losing_status() -> Result<()> {
+        let mut shell = new_shell().await?;
+        let _ = run(
+            &mut shell,
+            "trap 'echo trapped' USR1; exec 3> >(read -r line; exit 6); pid=$!; who=old",
+        )
+        .await?;
+        let params = shell.default_exec_params();
+        let mut writer = params.try_fd(&shell, 3).context("substitution writer")?;
+        let signals = shell.signals().clone();
+        let signal = brush_core::sys::signal::Signal::SIGUSR1;
+        let mut wait = Box::pin(run(&mut shell, "wait -p who \"$pid\""));
+        std::future::poll_fn(|cx| {
+            assert!(wait.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        signals.send(signal)?;
+        let (status, output) = wait.await?;
+        assert_eq!(i32::from(status), 128 + signal as i32);
+        assert_eq!(output, "trapped\n");
+        assert_eq!(shell.env_str("who"), None);
+        writer.write_all(b"release\n")?;
+        assert_eq!(run(&mut shell, "wait \"$pid\"").await?.0, 6);
+        assert_eq!(run(&mut shell, "wait \"$pid\"").await?.0, 6);
+        Ok(())
+    }
 }
