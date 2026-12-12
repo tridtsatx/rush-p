@@ -114,6 +114,7 @@ async fn signals_and_jobs() -> Result<()> {
     background_jobs_have_pids_to_wait_for_and_kill().await?;
     wait_n_and_jobs().await?;
     foreign_processes_go_to_the_hosts_signaler().await?;
+    group_sends_stay_inside_the_embedded_shell().await?;
     Ok(())
 }
 
@@ -205,6 +206,25 @@ async fn wait_n_and_jobs() -> Result<()> {
         [1]+  Running                    while :; do\n    :;\ndone &\n\
         [1]+ Running\n1\n0\nkilled=0\nfg=1\n";
     assert_eq!(out, expected);
+    Ok(())
+}
+
+async fn group_sends_stay_inside_the_embedded_shell() -> Result<()> {
+    RECORD.take();
+    let dir = tempfile::tempdir()?;
+    let script = r"
+        exec > out
+        trap 'echo parent' TERM
+        (kill 0; echo survived)
+        echo sub=$?
+        kill -0 0 && echo alive
+        kill 0
+        echo done
+    ";
+    let (status, out) = run(dir.path(), script).await?;
+    assert_eq!(status, 0);
+    assert_eq!(out, "parent\nsub=143\nalive\nparent\ndone\n");
+    assert_eq!(RECORD.take(), Vec::<String>::new());
     Ok(())
 }
 

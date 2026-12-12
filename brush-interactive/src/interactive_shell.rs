@@ -187,8 +187,11 @@ impl<'a, IB: InputBackend, SE: brush_core::ShellExtensions> InteractiveShell<'a,
     async fn run_interactively_once(&mut self) -> Result<InteractiveExecutionResult, ShellError> {
         let mut shell = self.shell.lock().await;
 
-        // Check for any completed jobs.
-        shell.check_for_completed_jobs()?;
+        // Only a prompt reports and retires jobs. A script can still `wait %1`
+        // or `wait -n` for a job that finished on a previous input line.
+        if shell.options().interactive {
+            shell.check_for_completed_jobs()?;
+        }
 
         // Everything between here and reading input is prompt work, and a shell that displays
         // no prompt does none of it: `script | brush -s` reads commands through this loop but
@@ -306,7 +309,14 @@ impl<'a, IB: InputBackend, SE: brush_core::ShellExtensions> InteractiveShell<'a,
         let signals = shell.signals().clone();
         let run = shell.run_string(read_result, &source_info, &params);
         let result = match brush_core::signals::until_ended(&signals, run).await {
-            Ok(result) => Ok(InteractiveExecutionResult::Executed(result)),
+            Ok(result) => {
+                // A cancelled command never set its status. Otherwise leave `$?`
+                // alone: even a blank or comment-only line returns success here.
+                if matches!(result.exit_code, brush_core::ExecutionExitCode::Interrupted) {
+                    shell.set_last_exit_status(result.exit_code.into());
+                }
+                Ok(InteractiveExecutionResult::Executed(result))
+            }
             Err(e) => Ok(InteractiveExecutionResult::Failed(e)),
         };
 

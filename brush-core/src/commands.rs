@@ -292,6 +292,7 @@ pub fn compose_launch_request<S: AsRef<str>, SE: extensions::ShellExtensions>(
         open_files: context.iter_fds().into(),
         process_group: processes::ProcessGroup::Inherit,
         kill_on_drop: context.shell.options().kill_external_commands_on_drop,
+        signal_dispositions: context.shell.signals().program_dispositions(),
     }
 }
 
@@ -567,6 +568,12 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             let cmd_context = ExecutionContext::new(&mut shell, command_name, params);
 
             let result = execute_builtin_command(&builtin, cmd_context, args).await;
+            // A standalone builtin stage has no inner pipeline to act on a
+            // signal from the builtin itself (e.g. `kill -USR1 0 | cat`).
+            let result = match shell.signals().take_fatal() {
+                Some(signal) => Ok(crate::signals::killed_by(signal)),
+                None => result,
+            };
             let result = shell.end_subshell(result, || stderr);
 
             // Update $_ after command execution.
@@ -790,7 +797,25 @@ pub(crate) fn execute_external_command(
     match context.shell.process_launcher().spawn(request) {
         Ok(child) => {
             // A background job's command started a program: `$!` is its.
+            let child = context.shell.signals().track_program(child);
             context.shell.report_start(child.pid());
+            let child = if let Some(signal) =
+                sys::signal::CHILD_SIGNAL.map(traps::TrapSignal::Signal)
+                && context
+                    .shell
+                    .traps()
+                    .get_handler(signal)
+                    .is_some_and(|handler| !handler.inherited && !handler.command.is_empty())
+            {
+                let owner = context.shell.signals().clone();
+                let in_handler = context.shell.call_stack().is_trap_signal_active(signal);
+                child.map_result(move |result| {
+                    owner.child_completed(in_handler);
+                    result
+                })
+            } else {
+                child
+            };
             Ok(ExecutionSpawnResult::StartedProcess(match fd_pipes {
                 Some(fd_pipes) => child.keep_until_exit(fd_pipes),
                 None => child,
@@ -932,6 +957,10 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
     // Instantiate a subshell to run the command in.
     let mut subshell = shell.clone();
 
+    subshell
+        .signals()
+        .prepare_child(false, shell.options().enable_job_control);
+
     // Command substitutions don't inherit errexit by default. Only inherit it when
     // command_subst_inherits_errexit is enabled, otherwise disable errexit in the subshell.
     if !shell.options().command_subst_inherits_errexit {
@@ -966,7 +995,10 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
 
     // Now observe the command's completion.
     let run_result = cmd_join_handle.await?;
-    let cmd_result = run_result?;
+    let (cmd_result, ran_child) = run_result?;
+    if ran_child {
+        shell.child_completed();
+    }
 
     if let Some(limit) = limit
         && output.len() > limit
@@ -997,7 +1029,7 @@ async fn run_substitution_command(
     mut shell: Shell<impl extensions::ShellExtensions>,
     mut params: ExecutionParameters,
     command: String,
-) -> Result<ExecutionResult, error::Error> {
+) -> Result<(ExecutionResult, bool), error::Error> {
     // Parse the string into a whole shell program.
     let parse_result = shell.parse_string(command);
 
@@ -1008,7 +1040,7 @@ async fn run_substitution_command(
         if let Some(redir) = try_unwrap_bare_input_redir_program(program) {
             interp::setup_redirect(&mut shell, &mut params, redir).await?;
             std::io::copy(&mut params.stdin(&shell), &mut params.stdout(&shell))?;
-            return Ok(ExecutionResult::new(0));
+            return Ok((ExecutionResult::success(), false));
         }
     }
 
@@ -1016,9 +1048,10 @@ async fn run_substitution_command(
     let source_info = crate::SourceInfo::from("main");
 
     // Handle the parse result using default shell behavior.
-    shell
+    let result = shell
         .run_parsed_result(parse_result, &source_info, &params)
-        .await
+        .await?;
+    Ok((result, true))
 }
 
 // Detects a subshell command that consists solely of a single input redirection

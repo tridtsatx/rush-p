@@ -12,7 +12,9 @@ use crate::sys;
 /// This is used for custom stream implementations in `OpenFile`.
 ///
 /// Types that implement this trait are expected to be cloneable via the
-/// `clone_box` function.
+/// `clone_box` function. Streams without a native descriptor must return
+/// [`std::io::ErrorKind::WouldBlock`] when input is not ready, rather than block:
+/// shell builtins read them cooperatively on the embedding runtime.
 pub trait Stream: std::io::Read + std::io::Write + Send + Sync {
     /// Clones the stream into a boxed trait object.
     fn clone_box(&self) -> Box<dyn Stream>;

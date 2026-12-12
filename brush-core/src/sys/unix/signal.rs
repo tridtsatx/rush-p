@@ -2,7 +2,10 @@
 
 use crate::{error, sys, traps};
 
-pub(crate) use nix::sys::signal::Signal;
+pub use nix::sys::signal::Signal;
+
+/// The signal raised when one of the shell's children exits.
+pub const CHILD_SIGNAL: Option<Signal> = Some(Signal::SIGCHLD);
 
 pub(crate) fn continue_process(pid: sys::process::ProcessId) -> Result<(), error::Error> {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::SIGCONT)
@@ -30,7 +33,7 @@ pub fn kill_process(
     signal: traps::TrapSignal,
 ) -> Result<(), error::Error> {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), real_signal(signal)?)
-        .map_err(|_errno| error::ErrorKind::FailedToSendSignal)?;
+        .map_err(signal_error)?;
 
     Ok(())
 }
@@ -117,7 +120,84 @@ pub(crate) fn chld_signal_listener() -> Result<tokio::signal::unix::Signal, erro
     Ok(signal)
 }
 
-pub use tokio::signal::ctrl_c as await_ctrl_c;
+/// Waits for Ctrl-C without replacing an ignored SIGINT with Tokio's handler.
+pub async fn await_ctrl_c() -> std::io::Result<()> {
+    if is_ignored(Signal::SIGINT) {
+        std::future::pending().await
+    } else {
+        tokio::signal::ctrl_c().await
+    }
+}
+
+fn is_ignored(signal: Signal) -> bool {
+    let mut action = std::mem::MaybeUninit::<nix::libc::sigaction>::uninit();
+    // SAFETY: a null new action only queries the disposition, writing into `action`.
+    if unsafe { nix::libc::sigaction(signal as i32, std::ptr::null(), action.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: a successful sigaction query initialized `action`.
+    unsafe { action.assume_init() }.sa_sigaction == nix::libc::SIG_IGN
+}
+
+/// The runtime ignores SIGPIPE before `main`. Remember the incoming disposition
+/// without changing it, so a real inherited ignore is distinct from Rust's.
+static PIPE_IGNORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// SAFETY: the loader calls this C function once before main. It only queries
+// sigaction and stores the result in a statically initialized atomic.
+#[used]
+#[cfg_attr(
+    target_vendor = "apple",
+    unsafe(link_section = "__DATA,__mod_init_func")
+)]
+#[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = ".init_array"))]
+static CAPTURE_PIPE: extern "C" fn() = {
+    extern "C" fn capture() {
+        PIPE_IGNORED.store(
+            is_ignored(Signal::SIGPIPE),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    capture
+};
+
+pub(crate) const fn terminal_stop_signals() -> u64 {
+    (1 << Signal::SIGTSTP as i32) | (1 << Signal::SIGTTIN as i32) | (1 << Signal::SIGTTOU as i32)
+}
+
+/// Applies the shell's dispositions immediately before exec, in the child only.
+pub(crate) fn set_child_dispositions((ignored, reset): (u64, u64)) -> std::io::Result<()> {
+    for (mut mask, disposition) in [(ignored, libc::SIG_IGN), (reset, libc::SIG_DFL)] {
+        while mask != 0 {
+            let number = mask.trailing_zeros().cast_signed();
+            mask &= mask - 1;
+            if matches!(number, libc::SIGKILL | libc::SIGSTOP) {
+                continue;
+            }
+            // SAFETY: SIG_IGN and SIG_DFL install no custom signal handler.
+            if unsafe { libc::signal(number, disposition) } == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Signals ignored before the shell installs its own listeners.
+pub(crate) fn inherited_ignored() -> u64 {
+    let mut ignored = 0;
+    for signal in Signal::iterator() {
+        let inherited = if signal == Signal::SIGPIPE {
+            PIPE_IGNORED.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            is_ignored(signal)
+        };
+        if inherited {
+            ignored |= 1u64 << signal as i32;
+        }
+    }
+    ignored
+}
 
 /// Passes every `signal` the process receives on to `target`, as long as the target is
 /// there. `false` if the signal cannot be listened for (outside a runtime, or one the
@@ -144,7 +224,7 @@ pub(crate) fn forward(
                 break;
             };
             // A stop signal is refused: the process goes on, as an in-process shell must.
-            let _ = target.send(signal);
+            target.receive(signal);
         }
     });
     true

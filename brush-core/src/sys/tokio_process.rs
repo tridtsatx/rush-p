@@ -99,6 +99,15 @@ pub fn compose_std_command(command: LaunchRequest) -> std::io::Result<std::proce
     cmd.current_dir(command.working_dir);
     cmd.env_clear();
     cmd.envs(command.env);
+    #[cfg(unix)]
+    if command.signal_dispositions != (0, 0) {
+        // SAFETY: only async-signal-safe disposition changes between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                super::signal::set_child_dispositions(command.signal_dispositions)
+            });
+        }
+    }
 
     // A closed standard stream gets the null device.
     // TODO(redirection): close it instead, as bash does (e.g., with a `pre_exec`

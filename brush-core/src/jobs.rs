@@ -307,9 +307,14 @@ impl JobManager {
             let _ = job.wait().await?;
         }
         // As bash's, it forgets every status kept for a later `wait PID` too.
-        self.finished.clear();
+        self.forget_finished();
 
         Ok(self.sweep_completed_jobs())
+    }
+
+    /// Discards the statuses kept for `wait PID` after a successful `wait` with no operands.
+    pub fn forget_finished(&mut self) {
+        self.finished.clear();
     }
 
     /// Waits for the first of the jobs with the given IDs to finish (`wait -n`); returns its
@@ -322,6 +327,10 @@ impl JobManager {
         &mut self,
         ids: &[usize],
     ) -> Option<(usize, Result<ExecutionResult, error::Error>)> {
+        if let &[id] = ids {
+            let job = self.jobs.iter_mut().find(|job| job.id == id)?;
+            return Some((id, job.wait().await));
+        }
         let waits: Vec<_> = self
             .jobs
             .iter_mut()

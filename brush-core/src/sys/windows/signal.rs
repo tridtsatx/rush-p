@@ -7,6 +7,7 @@
 
 // Everything but the signals themselves is the stubs': nothing can be sent with them.
 pub(crate) use crate::sys::stubs::signal::*;
+pub use crate::sys::stubs::signal::{check_signalable, kill_process};
 pub use tokio::signal::ctrl_c as await_ctrl_c;
 
 use crate::error;
@@ -80,6 +81,9 @@ signals! {
     SIGPWR = 30,
     SIGSYS = 31,
 }
+
+/// The signal raised when one of the shell's children exits.
+pub const CHILD_SIGNAL: Option<Signal> = Some(Signal::SIGCHLD);
 
 impl std::str::FromStr for Signal {
     type Err = error::Error;

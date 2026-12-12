@@ -77,7 +77,11 @@ impl TrapCommand {
     fn display_all_handlers(
         context: &brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
     ) -> Result<(), brush_core::Error> {
-        for (signal, _) in context.shell.traps().iter_handlers() {
+        Self::display_handlers_for(context, TrapSignal::Exit)?;
+        for signal in brush_core::sys::signal::Signal::iterator() {
+            Self::display_handlers_for(context, TrapSignal::Signal(signal))?;
+        }
+        for signal in [TrapSignal::Debug, TrapSignal::Err, TrapSignal::Return] {
             Self::display_handlers_for(context, signal)?;
         }
         Ok(())
@@ -87,12 +91,25 @@ impl TrapCommand {
         context: &brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
         signal_type: TrapSignal,
     ) -> Result<(), brush_core::Error> {
-        if let Some(handler) = context.shell.traps().get_handler(signal_type) {
-            writeln!(
-                context.stdout(),
-                "trap -- '{}' {signal_type}",
-                handler.command
-            )?;
+        let command = if let TrapSignal::Signal(signal) = signal_type
+            && context.shell.signals().ignored_on_entry(signal)
+        {
+            Some("")
+        } else {
+            context
+                .shell
+                .traps()
+                .get_handler(signal_type)
+                .map(|handler| handler.command.as_str())
+        };
+        if let Some(command) = command {
+            let name = signal_type.as_str();
+            let name = if context.shell.options().posix_mode {
+                name.strip_prefix("SIG").unwrap_or(name)
+            } else {
+                name
+            };
+            writeln!(context.stdout(), "trap -- '{command}' {name}")?;
         }
         Ok(())
     }

@@ -44,6 +44,63 @@ pub fn poll_for_input(file: &OpenFile, timeout: Duration) -> std::io::Result<boo
     poll_fd_for_input(fd, deadline)
 }
 
+/// Reads only input already available, without buffering bytes belonging to the next reader.
+///
+/// Returns `WouldBlock` when no input is ready. Custom streams without a native descriptor
+/// must themselves return `WouldBlock` rather than block.
+pub fn read_ready(file: &mut OpenFile, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read as _;
+
+    let Ok(fd) = file.try_borrow_as_fd() else {
+        return file.read(buf);
+    };
+    if !poll_fd_for_input(fd, Some(Instant::now()))? {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    // Read the descriptor directly: std's Stdin buffers beyond the requested byte,
+    // hiding subsequent bytes from readiness checks and from other shell readers.
+    nix::unistd::read(fd, buf).map_err(|error| {
+        if error == nix::errno::Errno::EINTR {
+            std::io::ErrorKind::WouldBlock.into()
+        } else {
+            std::io::Error::from_raw_os_error(error as i32)
+        }
+    })
+}
+
+/// Waits cooperatively for input or an absolute deadline, without starting a reader thread.
+///
+/// Dropping the future unregisters and closes its private descriptor; no read remains alive.
+/// Custom streams without a descriptor must provide nonblocking reads.
+pub async fn wait_for_input(file: &OpenFile, deadline: Option<Instant>) -> std::io::Result<()> {
+    let Ok(fd) = file.try_borrow_as_fd() else {
+        tokio::task::yield_now().await;
+        return Ok(());
+    };
+    if poll_for_input(file, Duration::ZERO)? {
+        return Ok(());
+    }
+
+    // A private descriptor lets concurrent shell tasks watch the same underlying input
+    // without registering the same descriptor twice in the runtime.
+    let owned = fd.try_clone_to_owned()?;
+    // SAFETY: AsyncFd owns this private OwnedFd until deregistration; it never changes.
+    let readiness = unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(owned, tokio::io::Interest::READABLE)?
+    };
+    let wait = readiness.readable();
+    if let Some(deadline) = deadline {
+        if let Ok(ready) =
+            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), wait).await
+        {
+            let _ready = ready?;
+        }
+    } else {
+        let _ready = wait.await?;
+    }
+    Ok(())
+}
+
 /// Polls a file descriptor for input readability with a deadline.
 ///
 /// Returns `Ok(true)` if data is available, `Ok(false)` if deadline passed.
@@ -79,9 +136,12 @@ fn poll_fd_for_input(fd: BorrowedFd<'_>, deadline: Option<Instant>) -> std::io::
                 let revents = poll_fds[0].revents().unwrap_or(PollFlags::empty());
                 // POLLIN means data available. POLLHUP/POLLERR without POLLIN means
                 // EOF/error - return true so caller reads and gets the proper result.
-                return Ok(
-                    revents.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
-                );
+                return Ok(revents.intersects(
+                    PollFlags::POLLIN
+                        | PollFlags::POLLHUP
+                        | PollFlags::POLLERR
+                        | PollFlags::POLLNVAL,
+                ));
             }
             Err(nix::errno::Errno::EINTR) => (), // Retry on signal with recalculated timeout.
             Err(e) => return Err(std::io::Error::from_raw_os_error(e as i32)),

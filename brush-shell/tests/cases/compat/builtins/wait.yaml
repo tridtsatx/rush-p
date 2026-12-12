@@ -52,11 +52,12 @@ cases:
       wait
       echo "after wait all"
 
-  - name: "wait -n not implemented"
-    known_failure: true # TODO(builtins): wait -n not implemented
+  - name: "wait -n returns each job's status once"
     stdin: |
       (exit 0) &
       (exit 5) &
+      # Both jobs have finished before wait, so their order is the job table's.
+      sleep 0.2
       wait -n
       echo "first done, status: $?"
       wait -n
@@ -70,7 +71,6 @@ cases:
       echo "status: $?"
 
   - name: "wait %job returns the job's status"
-    ignore_stderr: true # brush also prints "[1]+Done" for the job; see the next case
     stdin: |
       set -m
       { sleep 0.2; exit 3; } &
@@ -89,7 +89,6 @@ cases:
       echo "still here"
 
   - name: "wait %job for a job that already finished"
-    known_failure: true # TODO(jobs): brush prints "[1]+Done" for a finished job and drops it before wait sees it
     stdin: |
       set -m
       (exit 3) &
@@ -116,7 +115,6 @@ cases:
       echo "status: $?"
 
   - name: "wait for a process that isn't the shell's child"
-    known_failure: true # TODO(signals): a job's shell code isn't a process to wait for or signal
     ignore_stderr: true
     stdin: |
       wait 12345
@@ -135,7 +133,6 @@ cases:
       echo "status: $?"
 
   - name: "wait %job for a job killed before it"
-    known_failure: true # TODO(signals): a job's shell code isn't a process to wait for or signal
     stdin: |
       n=0; while [ "$n" -lt 20 ]; do sleep 0.1; n=$((n + 1)); done &
       kill %1
@@ -146,7 +143,7 @@ cases:
   # bash runs `cmd &` in the job's own process: a signal to its `$!` or `%job` reaches the
   # program alone, and `wait` reports what the program did with it.
   - name: "a job's program that handles the signal sent to its $! is waited for"
-    skip: true # TODO(signals): hangs: a wait for a job's program never returns
+    timeout_in_seconds: 5
     stdin: |
       sh -c 'trap "exit 0" TERM; echo ready > ready; while :; do sleep 0.05; done' &
       while [ ! -s ready ]; do sleep 0.05; done
@@ -156,7 +153,7 @@ cases:
       rm ready
 
   - name: "a job's program that handles the signal sent to its job spec is waited for"
-    skip: true # TODO(signals): hangs: a wait for a job's program never returns
+    timeout_in_seconds: 5
     stdin: |
       sh -c 'trap "exit 0" TERM; echo ready > ready; while :; do sleep 0.05; done' &
       while [ ! -s ready ]; do sleep 0.05; done

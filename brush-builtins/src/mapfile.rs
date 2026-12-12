@@ -1,5 +1,3 @@
-use std::io::Read;
-
 use brush_core::{ErrorKind, ExecutionExitCode, ExecutionResult, builtins, env, error, variables};
 
 /// Read lines from standard input into an indexed array variable.
@@ -60,7 +58,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for MapFileCommand {
 
     async fn execute(
         self,
-        context: brush_core::ExecutionContext<'_, SE>,
+        mut context: brush_core::ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
         if self.callback_group_size != 5000 || self.callback.is_some() {
             return error::unimp("mapfile -C/-c is not yet implemented");
@@ -94,36 +92,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for MapFileCommand {
             .try_fd(fd)
             .ok_or_else(|| ErrorKind::BadFileDescriptor(fd))?;
 
-        // Read!
-        let lines = self.read_lines(input_file).await?;
-
-        if let Some(origin) = origin {
-            // -O: preserve existing array, assign at offset.
-            for (elem_idx, value) in lines.into_iter().enumerate() {
-                // If the user is getting to wraparounds in *bash*, they got bigger problems.
-                #[allow(clippy::cast_possible_wrap)]
-                let elem_idx = elem_idx as i64;
-                context.shell.env_mut().update_or_add_array_element(
-                    &self.array_var_name,
-                    (elem_idx + origin).to_string(),
-                    value,
-                    |_| Ok(()),
-                    env::EnvironmentLookup::Anywhere,
-                    env::EnvironmentScope::Global,
-                )?;
-            }
-        } else {
-            // No -O: replace the entire variable (clears existing).
-            context.shell.env_mut().update_or_add(
-                &self.array_var_name,
-                variables::ShellValueLiteral::from(lines),
-                |_| Ok(()),
-                env::EnvironmentLookup::Anywhere,
-                env::EnvironmentScope::Global,
-            )?;
-        }
-
-        Ok(ExecutionResult::success())
+        self.read_lines(input_file, &mut context, origin).await
     }
 }
 
@@ -131,12 +100,25 @@ impl MapFileCommand {
     async fn read_lines(
         &self,
         mut input_file: brush_core::openfiles::OpenFile,
-    ) -> Result<Vec<String>, brush_core::Error> {
-        let _term_mode = setup_terminal_settings(&input_file)?;
+        context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+        origin: Option<i64>,
+    ) -> Result<ExecutionResult, brush_core::Error> {
+        let term_mode = setup_terminal_settings(&input_file)?;
+        let signals = context.shell.signals().clone();
 
-        let mut entries = vec![];
+        // Completed entries are visible to traps; an interrupted partial line is not.
+        if origin.is_none() {
+            context.shell.env_mut().update_or_add(
+                &self.array_var_name,
+                variables::ShellValueLiteral::from(Vec::<String>::new()),
+                |_| Ok(()),
+                env::EnvironmentLookup::Anywhere,
+                env::EnvironmentScope::Global,
+            )?;
+        }
+        let mut entry_count = 0i64;
         let mut read_count = 0;
-        let max_count = self.max_count.try_into()?;
+        let max_count = self.max_count;
         let delimiter = match &self.delimiter {
             Some(d) if d.is_empty() => b'\0',
             Some(d) => d.as_bytes().first().copied().unwrap_or(b'\n'),
@@ -145,15 +127,38 @@ impl MapFileCommand {
 
         let mut buf = [0u8; 1];
 
-        while max_count == 0 || entries.len() < max_count {
+        while max_count == 0 || entry_count < max_count {
             let mut line = vec![];
             let mut saw_delimiter = false;
 
             loop {
-                match input_file.read(&mut buf) {
-                    Ok(0) => break,                                         // End of input
-                    Ok(1) if buf[0] == b'\x03' => break,                    // Ctrl+C
-                    Ok(1) if buf[0] == b'\x04' && line.is_empty() => break, // Ctrl+D
+                match brush_core::sys::poll::read_ready(&mut input_file, &mut buf) {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::select! {
+                            biased;
+                            _ = signals.input_interrupted() => {
+                                if let Some(result) =
+                                    Box::pin(context.shell.act_on_signals(&context.params)).await?
+                                {
+                                    return Ok(result);
+                                }
+                            }
+                            ready = brush_core::sys::poll::wait_for_input(&input_file, None) => ready?,
+                        }
+                    }
+                    Ok(0) => break, // End of input
+                    Ok(1) if buf[0] == b'\x03' && term_mode.is_some() => {
+                        if let Ok(signal) = brush_core::sys::signal::Signal::try_from(2) {
+                            signals.send(signal)?;
+                        }
+                        if let Some(result) =
+                            Box::pin(context.shell.act_on_signals(&context.params)).await?
+                        {
+                            return Ok(result);
+                        }
+                        return Ok(ExecutionResult::new(130));
+                    }
+                    Ok(1) if buf[0] == b'\x04' && term_mode.is_some() && line.is_empty() => break,
                     Ok(1) => {
                         let byte = buf[0];
                         line.push(byte);
@@ -163,11 +168,6 @@ impl MapFileCommand {
                         }
                     }
                     Ok(_) => unreachable!("input can only be 0, 1, or error"),
-                    // Nothing to read yet, but more may come (e.g., an empty in-memory pipe
-                    // on wasm whose writer, another task, hasn't finished): let it run.
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        tokio::task::yield_now().await;
-                    }
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -187,16 +187,27 @@ impl MapFileCommand {
 
             let line_str = String::from_utf8_lossy(&line).to_string();
 
-            entries.push(line_str);
+            context.shell.env_mut().update_or_add_array_element(
+                &self.array_var_name,
+                origin.unwrap_or(0).wrapping_add(entry_count).to_string(),
+                line_str,
+                |_| Ok(()),
+                env::EnvironmentLookup::Anywhere,
+                env::EnvironmentScope::Global,
+            )?;
+            entry_count += 1;
         }
 
-        Ok(entries)
+        Ok(ExecutionResult::success())
     }
 }
 
 fn setup_terminal_settings(
     file: &brush_core::openfiles::OpenFile,
 ) -> Result<Option<brush_core::terminal::AutoModeGuard>, brush_core::Error> {
+    if !file.is_terminal() {
+        return Ok(None);
+    }
     let mode = brush_core::terminal::AutoModeGuard::new(file.to_owned()).ok();
     if let Some(mode) = &mode {
         let config = brush_core::terminal::Settings::builder()
@@ -234,7 +245,18 @@ mod tests {
             array_var_name: "MAPFILE".to_owned(),
         };
 
-        let lines = command.read_lines(file).await.unwrap();
-        assert_eq!(lines, ["a", "b", "c"]);
+        let mut shell = brush_core::Shell::builder()
+            .profile(brush_core::ProfileLoadBehavior::Skip)
+            .rc(brush_core::RcLoadBehavior::Skip)
+            .build()
+            .await
+            .unwrap();
+        let params = shell.default_exec_params();
+        let mut context =
+            brush_core::ExecutionContext::new(&mut shell, "mapfile".to_owned(), params);
+        let result = command.read_lines(file, &mut context, None).await.unwrap();
+        assert!(result.exit_code.is_success());
+        let (_, variable) = shell.env().get("MAPFILE").unwrap();
+        assert_eq!(variable.value().element_values(&shell), ["a", "b", "c"]);
     }
 }

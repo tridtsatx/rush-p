@@ -1,6 +1,6 @@
-use std::io::Write;
+use std::ops::ControlFlow;
 
-use brush_core::{ExecutionExitCode, ExecutionResult, builtins, env, error, variables};
+use brush_core::{ExecutionResult, builtins, env, error, variables};
 
 /// Wait for jobs to terminate.
 #[derive(winnow_args::Args)]
@@ -43,10 +43,9 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
             return error::unimp("wait -f with job control enabled");
         }
 
-        // A trapped signal ends the wait, with status 128+n; its trap runs once `wait`
-        // returns. A signal that ends the shell ends it here too. Polled first: a signal
-        // that arrived as the job ended (the job sent it, then exited) still ends the wait.
-        let signals = context.shell.signals().clone();
+        if let Some(name) = &self.variable_to_receive_id {
+            context.shell.env_mut().unset(name)?;
+        }
 
         // The jobs named, in order; operands that name none are reported.
         let (named, mut result) = self.named_jobs(&mut context)?;
@@ -75,20 +74,13 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
                     })
                     .collect()
             };
-            let first = tokio::select! {
-                biased;
-                interruption = interrupted(&signals) => return Ok(interruption),
-                first = context.shell.jobs_mut().wait_any(&candidates) => first,
-            };
-            let Some((id, outcome)) = first else {
-                return Ok(ExecutionResult::new(NOT_A_CHILD));
-            };
-            return finish(
+            let (ControlFlow::Break(result) | ControlFlow::Continue(result)) = wait_for(
                 &mut context,
-                id,
-                outcome,
+                &candidates,
                 self.variable_to_receive_id.as_deref(),
-            );
+            )
+            .await?;
+            return Ok(result);
         }
 
         if !self.ids.is_empty() {
@@ -105,33 +97,22 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
                         continue;
                     }
                 };
-                let outcome = tokio::select! {
-                    biased;
-                    interruption = interrupted(&signals) => return Ok(interruption),
-                    outcome = wait_for(&mut context, id) => outcome,
-                };
-                result = finish(
-                    &mut context,
-                    id,
-                    outcome,
-                    self.variable_to_receive_id.as_deref(),
-                )?;
+                match wait_for(&mut context, &[id], self.variable_to_receive_id.as_deref()).await? {
+                    ControlFlow::Break(interruption) => return Ok(interruption),
+                    ControlFlow::Continue(status) => result = status,
+                }
             }
             return Ok(result);
         }
 
-        // Wait for all jobs.
-        let jobs = tokio::select! {
-            biased;
-            interruption = interrupted(&signals) => return Ok(interruption),
-            jobs = context.shell.jobs_mut().wait_all() => jobs?,
-        };
-
-        if context.shell.options().enable_job_control {
-            for job in jobs {
-                writeln!(context.stdout(), "{job}")?;
+        // Keep completed statuses until the entire wait succeeds: a signal can
+        // interrupt it after any child, leaving its status for a later `wait PID`.
+        while let Some(id) = context.shell.jobs().jobs.first().map(|job| job.id) {
+            if let ControlFlow::Break(interruption) = wait_for(&mut context, &[id], None).await? {
+                return Ok(interruption);
             }
         }
+        context.shell.jobs_mut().forget_finished();
 
         Ok(ExecutionResult::success())
     }
@@ -162,17 +143,11 @@ impl WaitCommand {
                 }
             } else {
                 context.report_error(format_args!("`{id}': not a pid or valid job spec"))?;
-                result = ExecutionExitCode::InvalidUsage.into();
+                result = ExecutionResult::general_error();
             }
         }
         Ok((named, result))
     }
-}
-
-/// Waits until a signal interrupts `wait`; returns `wait`'s status then, 128+n.
-async fn interrupted(signals: &brush_core::signals::SignalTarget) -> ExecutionResult {
-    let signal = signals.interrupted().await;
-    ExecutionResult::new(u8::try_from(128 + signal as i32).unwrap_or(u8::MAX))
 }
 
 /// The ID of the job an operand names: a job spec (`%1`) or a job's process ID (`$!`).
@@ -214,20 +189,44 @@ fn name_in(
     Ok(())
 }
 
-/// Waits for the job with the given ID.
+/// A trapped signal interrupts `wait`, except that outside POSIX mode a CHLD
+/// trap runs during the wait and the wait continues.
 async fn wait_for(
     context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
-    id: usize,
-) -> Result<ExecutionResult, brush_core::Error> {
-    match context
-        .shell
-        .jobs_mut()
-        .jobs
-        .iter_mut()
-        .find(|job| job.id == id)
-    {
-        Some(job) => job.wait().await,
-        None => Ok(ExecutionResult::new(NOT_A_CHILD)),
+    ids: &[usize],
+    variable: Option<&str>,
+) -> Result<ControlFlow<ExecutionResult, ExecutionResult>, brush_core::Error> {
+    let signals = context.shell.signals().clone();
+    loop {
+        // A job can send a signal and finish in the same poll. Check again
+        // before reporting its status or assigning the `-p` variable.
+        let completed = tokio::select! {
+            biased;
+            _ = signals.interrupted() => None,
+            result = context.shell.jobs_mut().wait_any(ids) => {
+                let Some(job) = result else {
+                    return Ok(ControlFlow::Continue(ExecutionResult::new(NOT_A_CHILD)));
+                };
+                Some(job)
+            }
+        };
+        if let Some(signal) = signals.pending_interrupt() {
+            if Some(signal) != brush_core::sys::signal::CHILD_SIGNAL
+                || context.shell.options().posix_mode
+            {
+                if let Some((id, outcome)) = completed {
+                    let _ = finish(context, id, outcome, None)?;
+                }
+                let status = u8::try_from(128 + signal as i32).unwrap_or(u8::MAX);
+                return Ok(ControlFlow::Break(ExecutionResult::new(status)));
+            }
+            if let Some(leave) = context.shell.act_on_signals(&context.params).await? {
+                return Ok(ControlFlow::Break(leave));
+            }
+        }
+        if let Some((id, outcome)) = completed {
+            return finish(context, id, outcome, variable).map(ControlFlow::Continue);
+        }
     }
 }
 

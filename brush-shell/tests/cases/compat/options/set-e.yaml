@@ -1186,28 +1186,32 @@ cases:
 
   # Coproc with errexit
   - name: "coproc with failing command"
-    known_failure: true # TODO(wait): wait with job specs not implemented
     stdin: |
       set -e
-      coproc { exit 5; }
-      wait $COPROC_PID
+      coproc { until [ -e go ]; do :; done; exit 5; }
+      pid=$COPROC_PID
+      touch go
+      wait "$pid"
       echo "after coproc wait, status: $?"
 
   - name: "coproc with successful command"
-    known_failure: true # TODO(wait): wait with job specs not implemented
     stdin: |
       set -e
-      coproc { echo "from coproc"; }
-      cat <&${COPROC[0]}
-      wait $COPROC_PID
+      coproc { echo "from coproc"; until [ -e go ]; do :; done; }
+      pid=$COPROC_PID
+      read -r line <&${COPROC[0]}
+      echo "$line"
+      touch go
+      wait "$pid"
       echo "after coproc"
 
   - name: "coproc in conditional"
-    known_failure: true # TODO(wait): wait with job specs not implemented
     stdin: |
       set -e
-      coproc { exit 1; }
-      if wait $COPROC_PID; then
+      coproc { until [ -e go ]; do :; done; exit 1; }
+      pid=$COPROC_PID
+      touch go
+      if wait "$pid"; then
         echo "then"
       else
         echo "else"

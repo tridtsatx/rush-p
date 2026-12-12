@@ -52,7 +52,7 @@ rustix = { version = "1.1.6", features = ["fs"] }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 hostname = "0.4.2"
-tokio = { version = "1.52.3", features = [
+tokio = { version = "1.54.1", features = [
     "io-util",
     "macros",
     "net",
@@ -61,6 +61,7 @@ tokio = { version = "1.52.3", features = [
     "rt-multi-thread",
     "signal",
     "sync",
+    "time",
 ] }
 
 [target.'cfg(windows)'.dependencies]
@@ -71,6 +72,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }

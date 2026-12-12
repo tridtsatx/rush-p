@@ -80,7 +80,9 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
                 } else {
                     Disposition::Trapped
                 };
-                self.signals.set_disposition(signal, disposition);
+                if !self.signals.set_disposition(signal, disposition) {
+                    return;
+                }
             }
             TrapSignal::Exit => self.signals.follow_exit_trap(),
             TrapSignal::Debug | TrapSignal::Err | TrapSignal::Return => {}
@@ -94,10 +96,22 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     ///
     /// * `signal` - The signal (or pseudo-signal) whose trap to remove.
     pub fn remove_trap(&mut self, signal: TrapSignal) {
-        if let TrapSignal::Signal(signal) = signal {
-            self.signals.set_disposition(signal, Disposition::Default);
+        if let TrapSignal::Signal(signal) = signal
+            && !self.signals.set_disposition(signal, Disposition::Default)
+        {
+            return;
         }
         self.traps.remove_handlers(signal);
+    }
+
+    /// Reports completion to this shell, not to the process that hosts all the shells.
+    pub(crate) fn child_completed(&self) {
+        if let Some(signal) = crate::sys::signal::CHILD_SIGNAL {
+            self.signals.child_completed(
+                self.call_stack
+                    .is_trap_signal_active(TrapSignal::Signal(signal)),
+            );
+        }
     }
 
     /// Acts on the signals sent to the shell since it last looked: runs the trap of each
@@ -107,7 +121,7 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// # Arguments
     ///
     /// * `params` - Execution parameters for the traps.
-    pub(crate) async fn act_on_signals(
+    pub async fn act_on_signals(
         &mut self,
         params: &ExecutionParameters,
     ) -> Result<Option<ExecutionResult>, error::Error> {
@@ -127,10 +141,17 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
             }) else {
                 return Ok(None);
             };
-            let result =
-                Box::pin(self.invoke_trap_handler(TrapSignal::Signal(signal), params)).await?;
-            if result.is_exit() {
-                return Ok(Some(result));
+            let count = if Some(signal) == crate::sys::signal::CHILD_SIGNAL {
+                self.signals.take_children()
+            } else {
+                1
+            };
+            for _ in 0..count {
+                let result =
+                    Box::pin(self.invoke_trap_handler(TrapSignal::Signal(signal), params)).await?;
+                if result.is_exit() {
+                    return Ok(Some(result));
+                }
             }
         }
     }
@@ -195,10 +216,14 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         let mut params = params.clone();
         params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
 
-        // The guard leaves the handler, restoring `$?`, once this finishes -- or is cancelled.
-        self.enter_trap_handler(signal, Some(&handler))
+        // Each delivery sees the original pipeline, not the previous handler.
+        let saved = self.save_command_status();
+        let result = self
+            .enter_trap_handler(signal, Some(&handler))
             .run_string(&handler.command, &handler.source_info, &params)
-            .await
+            .await;
+        self.restore_command_status(saved);
+        result
     }
 
     /// Returns whether the given trap signal is inherited in the current

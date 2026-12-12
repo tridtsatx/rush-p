@@ -37,6 +37,83 @@ cases:
       trap - SIGINT
       trap -p INT
 
+  - name: "inherited ignores print with both trap -p forms and resist reset"
+    incompatible_platforms: ["windows", "wasi"]
+    stdin: |
+      trap '' USR1
+      "$BASH" -c '
+        echo initial
+        trap -p USR1
+        trap -p
+        trap "echo trapped" USR1
+        echo "set=$?"
+        trap -p USR1
+        trap -p
+        trap - USR1
+        echo "reset=$?"
+        trap -p USR1
+        trap -p
+        trap USR1
+        echo "short-reset=$?"
+        trap -p USR1
+        trap -p
+      '
+
+  - name: "trap -p interleaves inherited ignores with installed traps by signal number"
+    incompatible_platforms: ["windows", "wasi"]
+    stdin: |
+      trap '' USR2
+      "$BASH" -c 'trap "echo term" TERM; trap "echo usr1" USR1; trap -p'
+
+  - name: "an interactive shell resets an inherited ignore before trap -p"
+    incompatible_platforms: ["windows", "wasi"]
+    ignore_stderr: true # bash reports that it has no controlling terminal
+    stdin: |
+      trap '' USR1
+      "$BASH" --noprofile --norc -i -c '
+        echo initial
+        trap -p USR1
+        trap -p
+        trap "echo trapped" USR1
+        trap -p USR1
+        trap -p
+        trap - USR1
+        echo reset
+        trap -p USR1
+        trap -p
+      '
+
+  - name: "interactive inherited SIGINT SIGQUIT and SIGTERM ignores stay unchanged"
+    incompatible_platforms: ["windows", "wasi"]
+    ignore_stderr: true # bash reports that it has no controlling terminal
+    stdin: |
+      trap '' INT QUIT TERM
+      "$BASH" --noprofile --norc -i -c '
+        trap -p INT QUIT TERM
+        trap "echo trapped" INT QUIT TERM
+        echo "set=$?"
+        trap -p INT QUIT TERM
+        trap - INT QUIT TERM
+        echo "reset=$?"
+        trap -p INT QUIT TERM
+      '
+
+  - name: "resetting inherited INT keeps trap -p unchanged but restores shell interruption"
+    incompatible_platforms: ["windows", "wasi"]
+    stdin: |
+      trap '' INT
+      "$BASH" -c '
+        /bin/true
+        trap "echo trapped" INT
+        echo "set=$?"
+        trap -p INT
+        trap - INT
+        echo "reset=$?"
+        trap -p INT
+        kill -INT $$
+        echo after
+      '
+
   - name: "trap EXIT"
     stdin: |
       trap 'echo "[exit]"' EXIT
@@ -155,7 +232,6 @@ cases:
       echo "total: $count"
 
   - name: "A trap leaves PIPESTATUS as it found it"
-    known_failure: true # TODO(signals): PIPESTATUS isn't kept across a trap
     stdin: |
       trap 'true | false | true' USR1
       true | false | false; kill -USR1 $$; echo "signal: ${PIPESTATUS[*]}"
@@ -653,7 +729,6 @@ cases:
   # trap -p edge cases
   #
   - name: "trap -p - with no args shows all traps"
-    skip: true # TODO(signals): need to report on ignored signals
     stdin: |
       trap 'echo a' INT
       trap 'echo b' TERM

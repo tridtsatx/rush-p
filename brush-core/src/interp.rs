@@ -327,7 +327,20 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
     }
 
     let target = cloned_shell.signals().clone();
-    target.register_job_shell();
+    if shell.options().enable_job_control {
+        target.join_group(target.pid());
+        cloned_params.process_group_policy = ProcessGroupPolicy::NewProcessGroup;
+    } else {
+        target.prepare_child(true, false);
+    }
+    let pipeline = ao_list.additional.is_empty() && ao_list.first.seq.len() > 1;
+    if pipeline {
+        cloned_shell
+            .options_mut()
+            .run_last_pipeline_cmd_in_current_shell = false;
+    }
+    target.register_job_shell(pipeline);
+    let owner = shell.signals().clone();
 
     // The job runs in a shell of its own, so only its status leaves it.
     let join_handle = shell.task_spawner().spawn(async move {
@@ -347,6 +360,9 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
             }
         }
         let result = Box::pin(cloned_shell.finish_subshell(result, &cloned_params)).await;
+        if !pipeline {
+            owner.child_completed(false);
+        }
         Ok(cloned_shell.end_subshell(result, || cloned_params.try_stderr(&cloned_shell)))
     });
 
@@ -496,9 +512,10 @@ impl Execute for ast::Pipeline {
         if !result.is_success() && result.is_normal_flow() && !params.suppress_errexit && !self.bang
         {
             if shell.traps().handles(crate::traps::TrapSignal::Err) {
-                let trap_result = shell
-                    .invoke_trap_handler(crate::traps::TrapSignal::Err, &params)
-                    .await?;
+                // Keep the handler's saved command status out of every pipeline's future.
+                let trap_result =
+                    Box::pin(shell.invoke_trap_handler(crate::traps::TrapSignal::Err, &params))
+                        .await?;
 
                 // An `exit` or `return` in the handler takes effect here, with its own status.
                 //
@@ -566,6 +583,7 @@ async fn spawn_pipeline_processes(
     let mut pipe_writers = vec![];
     let mut spawn_results = VecDeque::new();
     let mut process_group_id: Option<i32> = None;
+    let mut shell_group = None;
 
     // Create pipes to use between commands, but only bother doing so if there's more than one
     // command.
@@ -592,13 +610,15 @@ async fn spawn_pipeline_processes(
         // Otherwise, we spawn a separate subshell for each command in the pipeline.
         //
 
-        let run_in_current_shell = pipeline_len == 1
-            || (current_pipeline_index == pipeline_len - 1
-                && shell.options().run_last_pipeline_cmd_in_current_shell
-                && !shell.options().enable_job_control);
+        let run_in_current_shell = !stage_is_child(shell, current_pipeline_index, pipeline_len);
 
         // Set up parameters appropriate for this command.
         let mut cmd_params = params.clone();
+
+        // `set -m` can enable job control in the same list that starts the job.
+        if shell.options().enable_job_control && !shell.is_subshell() {
+            cmd_params.process_group_policy = ProcessGroupPolicy::NewProcessGroup;
+        }
 
         // Install pipes.
         if let Some(Some(reader)) = pipe_readers.pop() {
@@ -618,13 +638,21 @@ async fn spawn_pipeline_processes(
 
         let pipeline_context = if !run_in_current_shell {
             // Make sure that all commands in the pipeline are in the same process group.
-            if current_pipeline_index > 0 {
+            if process_group_id.is_some() {
                 cmd_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
+            }
+            let target = Box::new(shell.clone());
+            if shell.options().interactive && !shell.is_subshell() {
+                target.signals().mark_foreground_stage();
+            }
+            if shell.options().enable_job_control && !shell.is_subshell() {
+                let group = *shell_group.get_or_insert_with(|| target.signals().pid());
+                target.signals().join_group(group);
             }
 
             PipelineExecutionContext {
                 shell: commands::ShellForCommand::OwnedShell {
-                    target: Box::new(shell.clone()),
+                    target,
                     parent: shell,
                 },
                 process_group_id,
@@ -664,6 +692,18 @@ async fn spawn_pipeline_processes(
     Ok(spawn_results)
 }
 
+/// A single command, or the last stage under `lastpipe`, runs in this shell.
+fn stage_is_child(
+    shell: &Shell<impl extensions::ShellExtensions>,
+    index: usize,
+    len: usize,
+) -> bool {
+    len > 1
+        && (index + 1 < len
+            || !shell.options().run_last_pipeline_cmd_in_current_shell
+            || shell.options().enable_job_control)
+}
+
 async fn wait_for_pipeline_processes_and_update_status(
     pipeline: &ast::Pipeline,
     mut process_spawn_results: VecDeque<ExecutionSpawnResult>,
@@ -674,14 +714,49 @@ async fn wait_for_pipeline_processes_and_update_status(
     let mut stopped_children = vec![];
     let mut last_failure_exit_code: Option<ExecutionExitCode> = None;
 
-    // Clear our the pipeline status so we can start filling it out.
     shell.last_pipeline_statuses_mut().clear();
 
-    while let Some(child) = process_spawn_results.pop_front() {
-        let wait_result = if !stopped_children.is_empty() {
-            child.poll().await?
+    // A later stage can finish while an earlier one is still waiting for the
+    // parent's CHLD trap. Notify on completion, but fold statuses in pipeline order.
+    let mut reaped = if pipeline.seq.len() > 1
+        && let Some(owner) = shell.signals().background_pipeline_owner()
+    {
+        let children = std::mem::take(&mut process_spawn_results);
+        let waits = children.into_iter().map(|child| async move {
+            let result = child.wait().await?;
+            if matches!(result, ExecutionWaitResult::Completed(_)) {
+                owner.child_completed(false);
+            }
+            Ok::<_, error::Error>(result)
+        });
+        Box::pin(futures::future::try_join_all(waits))
+            .await?
+            .into_iter()
+    } else {
+        Vec::new().into_iter()
+    };
+
+    loop {
+        let wait_result = if let Some(result) = reaped.next() {
+            result
+        } else if let Some(child) = process_spawn_results.pop_front() {
+            let result = if stopped_children.is_empty() {
+                child.wait().await?
+            } else {
+                child.poll().await?
+            };
+            if matches!(result, ExecutionWaitResult::Completed(_))
+                && stage_is_child(
+                    shell,
+                    shell.last_pipeline_statuses().len(),
+                    pipeline.seq.len(),
+                )
+            {
+                shell.child_completed();
+            }
+            result
         } else {
-            child.wait().await?
+            break;
         };
 
         match wait_result {
@@ -807,10 +882,14 @@ impl Execute for ast::CompoundCommand {
                 // from propagating to the parent shell. A signal sent to the subshell
                 // ends it alone.
                 let signals = subshell.signals().clone();
+                if shell.options().enable_job_control && !shell.is_subshell() {
+                    signals.join_group(signals.pid());
+                }
                 let result =
                     crate::signals::until_ended(&signals, list.execute(&mut subshell, params))
                         .await;
                 let result = Box::pin(subshell.finish_subshell(result, params)).await;
+                shell.child_completed();
                 Ok(shell.end_subshell(result, || Some(params.stderr(shell))))
             }
             Self::ForClause(f) => f.execute(shell, params).await,
@@ -869,9 +948,21 @@ impl Execute for ast::CoprocessCommand {
         let stdout_fd = shell.open_files_mut().add(stdout_reader.into())?;
         let stdin_fd = shell.open_files_mut().add(stdin_writer.into())?;
 
-        // Crete a subshell that the coprocess will own and run in.
+        // Like `cmd &`, the coprocess is a job with its own signal target.
         let mut child_shell = shell.clone();
         child_shell.options_mut().interactive = false;
+        let target = child_shell.signals().clone();
+        target.register_job_shell(false);
+        if shell.options().enable_job_control {
+            target.join_group(target.pid());
+        } else {
+            target.prepare_child(true, false);
+        }
+        let start = matches!(*self.body, ast::Command::Simple(_)).then(|| {
+            let (report, start) = tokio::sync::oneshot::channel();
+            target.expect_start_report(report);
+            start
+        });
 
         // Setup redirection for the coprocess's shell's stdin/stdout.
         let mut child_params = params.clone();
@@ -883,26 +974,44 @@ impl Execute for ast::CoprocessCommand {
             .set_fd(OpenFiles::STDOUT_FD, stdout_writer.into());
 
         let body = self.body.clone();
+        let owner = shell.signals().clone();
         let join_handle = shell.task_spawner().spawn(async move {
-            let pipeline_context = PipelineExecutionContext {
-                shell: commands::ShellForCommand::ParentShell(&mut child_shell),
-                process_group_id: None,
-            };
-            let spawn_result = body
-                .execute_in_pipeline(pipeline_context, child_params)
-                .await?;
-            match spawn_result.wait().await? {
-                ExecutionWaitResult::Completed(result) => Ok(result),
-                ExecutionWaitResult::Stopped(_) => Ok(ExecutionResult::stopped()),
-            }
+            let signals = child_shell.signals().clone();
+            let result = crate::signals::until_ended(&signals, async {
+                let pipeline_context = PipelineExecutionContext {
+                    shell: commands::ShellForCommand::ParentShell(&mut child_shell),
+                    process_group_id: None,
+                };
+                let spawned = body
+                    .execute_in_pipeline(pipeline_context, child_params)
+                    .await?;
+                match spawned.wait().await? {
+                    ExecutionWaitResult::Completed(result) => Ok(result),
+                    ExecutionWaitResult::Stopped(_) => Ok(ExecutionResult::stopped()),
+                }
+            })
+            .await;
+            signals.report_start(None);
+            owner.child_completed(false);
+            result
         });
 
-        let job = shell.jobs_mut().add_as_current(jobs::Job::new(
+        let mut job = jobs::Job::new(
             [jobs::JobTask::Internal(join_handle)],
             format!("coproc {name}"),
             jobs::JobState::Running,
-        ));
-        let job_id = job.id;
+        )
+        .in_shell(target.clone());
+        let pid = if let Some(start) = start
+            && let Ok(Some(pid)) = start.await
+        {
+            job.set_pid(pid);
+            pid
+        } else {
+            target.pid()
+        };
+        shell.jobs_mut().add_as_current(job);
+        shell.jobs_mut().set_last_background_pid(Some(pid));
 
         // Fill out the fd variable.
         let arr_value = ShellValue::from(vec![stdout_fd.to_string(), stdin_fd.to_string()]);
@@ -910,11 +1019,10 @@ impl Execute for ast::CoprocessCommand {
             .env_mut()
             .set_global(name.clone(), ShellVariable::new(arr_value))?;
 
-        // Set the job ID for the coprocess in a separate variable with the _PID suffix.
         let pid_name = format!("{name}_PID");
         shell
             .env_mut()
-            .set_global(pid_name, ShellVariable::new(job_id.to_string()))?;
+            .set_global(pid_name, ShellVariable::new(pid.to_string()))?;
 
         Ok(ExecutionResult::success())
     }
@@ -2196,6 +2304,9 @@ fn setup_process_substitution(
     // TODO(execute): Don't execute synchronously!
     // Execute in a subshell.
     let mut subshell = shell.clone();
+    subshell
+        .signals()
+        .prepare_child(true, shell.options().enable_job_control);
 
     // Set up execution parameters for the child execution.
     let mut child_params = params.clone();
@@ -2219,12 +2330,14 @@ fn setup_process_substitution(
     // Asynchronously spawn off the subshell; we intentionally don't block on its
     // completion.
     let subshell_cmd = subshell_cmd.to_owned();
+    let owner = shell.signals().clone();
     shell.task_spawner().spawn(async move {
         // Intentionally ignore the result of the subshell command.
         let _ = subshell_cmd
             .list
             .execute(&mut subshell, &child_params)
             .await;
+        owner.child_completed(false);
     });
 
     // Starting at 63 (a.k.a. 64-1)--and decrementing--look for an

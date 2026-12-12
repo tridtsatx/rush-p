@@ -34,7 +34,7 @@ pub(crate) struct KillCommand {
     args: Vec<String>,
 }
 
-brush_winnow_args_adapter::impl_parse_args!(KillCommand);
+brush_winnow_args_adapter::impl_parse_args!(KillCommand, keep_double_dash = args);
 
 /// What `kill` sends: a signal, or nothing (`-0`, `-s 0`), which only checks that the
 /// target is there.
@@ -88,6 +88,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for KillCommand {
         let mut targets = self.args.as_slice();
         if sending.is_none()
             && let Some((first, rest)) = targets.split_first()
+            && first != "--"
             && let Some(spec) = first.strip_prefix('-')
             && !spec.is_empty()
         {
@@ -100,6 +101,13 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for KillCommand {
                 return Ok(ExecutionResult::general_error());
             };
             sending = Some(parsed);
+            targets = rest;
+        }
+
+        // `--` also disambiguates a negative group ID from a signal number.
+        if let [separator, rest @ ..] = targets
+            && separator == "--"
+        {
             targets = rest;
         }
 
@@ -119,7 +127,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for KillCommand {
 
         let mut result = ExecutionResult::success();
         for target in targets {
-            if let Err(message) = send(&mut context, target, sending) {
+            if let Err(message) = send(&mut context, target, sending).await {
                 writeln!(context.stderr(), "{}: {message}", context.command_name)?;
                 result = ExecutionResult::general_error();
             }
@@ -131,7 +139,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for KillCommand {
 /// Sends to one target: a job (`%1`), or a process ID, which is the shell's own (`$$`,
 /// `$BASHPID`) or a shell it is a subshell of, a background job's (`$!`), or another
 /// process's. Errors are worded as bash words them.
-fn send(
+async fn send(
     context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
     target: &str,
     sending: Sending,
@@ -152,6 +160,20 @@ fn send(
         return Err(format!("{target}: arguments must be process or job IDs"));
     };
     let process_error = |error: &brush_core::Error| format!("({pid}) - {}", describe(error));
+
+    if pid <= 0 {
+        let signal = match sending {
+            Sending::Check => None,
+            Sending::Signal(TrapSignal::Signal(signal)) => Some(signal),
+            Sending::Signal(other) => return Err(format!("{other}: invalid signal specification")),
+        };
+        return context
+            .shell
+            .signals()
+            .signal_group(pid, signal, &signaler)
+            .await
+            .map_err(|error| process_error(&error));
+    }
 
     let shell_target = context
         .shell

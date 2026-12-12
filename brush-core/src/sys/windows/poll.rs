@@ -3,8 +3,10 @@
 use std::os::windows::io::AsRawHandle;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType};
+use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType, ReadFile,
+};
 use windows_sys::Win32::System::Console::GetConsoleMode;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -42,6 +44,67 @@ pub fn poll_for_input(file: &OpenFile, timeout: Duration) -> std::io::Result<boo
         FILE_TYPE_PIPE => Ok(poll_pipe(handle, timeout)),
         FILE_TYPE_CHAR if is_console(handle) => Ok(wait_for_console(handle, timeout)),
         _ => Ok(true),
+    }
+}
+
+/// Reads available input, returning `WouldBlock` rather than waiting on an empty pipe.
+pub fn read_ready(file: &mut OpenFile, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read as _;
+
+    if !poll_for_input(file, Duration::ZERO)? {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    if let OpenFile::Stdin(stdin) = file {
+        let handle = stdin.as_raw_handle();
+        if !is_console(handle) {
+            // std's Stdin can buffer the rest of a pipe, hiding it from the next
+            // readiness check. Read redirected input without that extra buffer.
+            let mut read = 0;
+            let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            // SAFETY: the handle stays open and `buf` holds at least `len` writable bytes.
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    buf.as_mut_ptr(),
+                    len,
+                    &raw mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let error = std::io::Error::last_os_error();
+                return if error.raw_os_error() == i32::try_from(ERROR_BROKEN_PIPE).ok() {
+                    Ok(0)
+                } else {
+                    Err(error)
+                };
+            }
+            return Ok(read as usize);
+        }
+    }
+    file.read(buf)
+}
+
+/// Waits cooperatively for input or an absolute deadline.
+///
+/// Anonymous pipes cannot be registered for overlapped I/O, so only their readiness is
+/// polled; no thread is left blocked in a read when the future is cancelled.
+pub async fn wait_for_input(file: &OpenFile, deadline: Option<Instant>) -> std::io::Result<()> {
+    if matches!(file, OpenFile::Stream(_)) {
+        tokio::task::yield_now().await;
+        return Ok(());
+    }
+    loop {
+        if poll_for_input(file, Duration::ZERO)? {
+            return Ok(());
+        }
+        let remaining = deadline.map_or(PIPE_POLL_INTERVAL, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        tokio::time::sleep(remaining.min(PIPE_POLL_INTERVAL)).await;
     }
 }
 

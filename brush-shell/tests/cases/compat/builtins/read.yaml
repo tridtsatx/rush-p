@@ -1,5 +1,44 @@
 name: "Builtins: read"
 cases:
+  - name: "read trap supplies input before the read completes"
+    incompatible_platforms: ["windows", "wasi"]
+    stdin: |
+      mkfifo input
+      exec 3<>input
+      trap 'echo "trap=$?"; printf "from-trap\n" >&3' USR1
+      sh -c 'sleep 0.1; kill -USR1 $PPID' &
+      read -r -t 1 -u 3 x
+      echo "read=$? x=[$x]"
+      wait
+
+  - name: "POSIX read interrupts without assigning partial input or consuming trap input"
+    incompatible_platforms: ["windows", "wasi"]
+    stdin: |
+      set -o posix
+      mkfifo input
+      exec 3<>input
+      printf partial >&3
+      x=old
+      trap 'echo "trap=$? x=[$x]"; printf "from-trap\n" >&3' INT
+      sh -c 'sleep 0.1; kill -INT $PPID' &
+      read -r -t 1 -u 3 x
+      echo "read=$? x=[$x]"
+      read -r -t 1 -u 3 x
+      echo "next=$? x=[$x]"
+      wait
+
+  - name: "read timeout includes time spent running a signal trap"
+    incompatible_platforms: ["windows", "wasi"]
+    stdin: |
+      mkfifo input
+      exec 3<>input
+      printf partial >&3
+      trap 'echo trapped; sleep 0.3' USR1
+      sh -c 'sleep 0.1; kill -USR1 $PPID' &
+      read -r -t 0.2 -u 3 x
+      echo "read=$? x=[$x]"
+      wait
+
   - name: "Basic read usage from file"
     test_files:
       - path: "data.txt"

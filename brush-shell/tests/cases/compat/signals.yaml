@@ -21,20 +21,15 @@ cases:
       echo done
 
   - name: "trap runs again for its signal arriving during the trap"
-    known_failure: true # TODO(signals): a signal that arrives while its own trap runs is dropped
     stdin: |
       n=0
       trap 'n=$((n + 1)); echo "in $n"; [ "$n" -lt 3 ] && kill -USR1 $$; echo "out $n"' USR1
       kill -USR1 $$
       echo done
 
-  # By job spec: brush's `$!` doesn't name a job that runs shell code (tracked in
-  # background_jobs.yaml). No `wait` follows the `kill`: under load, bash 5.3's can loop,
-  # reporting a job's process as not its child.
   # brush nests a signal's trap 8 deep, and runs the rest in turn at the eighth level. (One
   # line, so that the shell doesn't reach a safe point before reading the next.)
   - name: "trap runs again for its signal, nested many deep"
-    known_failure: true # TODO(signals): a signal that arrives while its own trap runs is dropped
     stdin: |
       n=0; trap 'n=$((n + 1)); [ $n -lt 20 ] && kill -USR1 $$' USR1; kill -USR1 $$; echo "n=$n"
 
@@ -57,7 +52,6 @@ cases:
       echo "read=$? x=$x"
 
   - name: "trapped signal interrupts read in POSIX mode"
-    known_failure: true # TODO(signals): a signal doesn't interrupt a blocked read
     stdin: |
       set -o posix
       trap 'echo got' USR1
@@ -100,11 +94,36 @@ cases:
       echo after
 
   - name: "SIGTERM ends a shell blocked in read"
-    known_failure: true # TODO(signals): a signal doesn't interrupt a blocked read
     stdin: |
       trap 'echo "x=[$x]"' EXIT
       exec 3< <(sleep 1; echo line)
       sh -c 'sleep 0.3; kill -TERM $PPID' &
+      read -r -u 3 x
+      echo after
+
+  - name: "untrapped SIGINT ends read after the shell has waited for a program"
+    stdin: |
+      trap 'echo "exit x=[$x]"' EXIT
+      /bin/true
+      exec 3< <(sleep 0.6; echo too-late)
+      sh -c 'sleep 0.15; kill -INT $PPID' &
+      read -r -u 3 x
+      echo after
+
+  - name: "SIGTERM ends mapfile before the writer finishes and keeps completed entries"
+    stdin: |
+      trap 'echo "a=[${a[*]}]"' EXIT
+      a=(old)
+      exec 3< <(printf 'first\npartial'; sleep 0.3; kill -TERM $$; sleep 0.3; echo rest)
+      mapfile -t -u 3 a
+      echo after
+
+  - name: "a trap can exit from a blocked read without assigning its partial input"
+    stdin: |
+      x=old
+      trap 'echo "x=[$x]"' EXIT
+      trap 'exit 7' USR1
+      exec 3< <(printf partial; sleep 0.3; kill -USR1 $$; sleep 0.3; printf 'rest\n')
       read -r -u 3 x
       echo after
 
@@ -149,10 +168,55 @@ cases:
 
   # The inner shell starts with SIGUSR1 ignored, as programs of a shell that ignores it do.
   - name: "a signal ignored when a non-interactive shell started can't be trapped"
-    known_failure: true # TODO(signals): a signal ignored on entry can still be trapped
     stdin: |
       trap '' USR1
       "$BASH" -c 'trap "echo trapped" USR1; trap -p USR1; trap - USR1; kill -USR1 $$; echo after'
+
+  - name: "an ignore inherited on entry survives subshells and child programs"
+    stdin: |
+      trap '' USR1
+      "$BASH" -c '
+        (trap "echo trapped" USR1; trap - USR1; kill -USR1 "$BASHPID"; echo subshell-alive)
+        sh -c "kill -USR1 \$\$; echo program-alive"
+        "$BASH" -c "trap - USR1; kill -USR1 \$\$; echo shell-alive"
+        echo after
+      '
+
+  - name: "an interactive shell can trap a signal ignored on entry"
+    ignore_stderr: true # bash reports that it has no controlling terminal
+    stdin: |
+      trap '' USR1
+      "$BASH" --noprofile --norc -i -c '
+        trap -p USR1
+        trap "echo trapped" USR1
+        trap -p USR1
+        kill -USR1 $$
+        trap - USR1
+        trap -p USR1
+        echo after
+      '
+
+  - name: "a subshell can reset an explicit ignore for its own programs"
+    ignore_stderr: true # job termination reporting
+    stdin: |
+      trap '' TERM
+      (trap - TERM; sh -c 'kill -TERM $$; echo unexpected'; echo "sub=$?")
+      sh -c 'kill -TERM $$; echo survived'
+
+  - name: "an inherited SIGPIPE ignore survives exec and cannot be trapped"
+    stdin: |
+      trap '' PIPE
+      "$BASH" -c 'trap "echo trapped" PIPE; trap -p PIPE; kill -PIPE $$; echo after'
+
+  - name: "an ignored signal stays ignored across exec after the shell trapped it"
+    stdin: |
+      trap 'echo trapped' USR1
+      trap '' USR1
+      "$BASH" -c 'trap -p USR1; kill -USR1 $$; echo after'
+
+  - name: "Rust's initial SIGPIPE ignore is not an inherited shell ignore"
+    stdin: |
+      "$BASH" -c 'trap "echo trapped" PIPE; trap -p PIPE; kill -PIPE $$; echo after'
 
   - name: "SIGTERM ends the shell again after its trap is reset"
     stdin: |
@@ -198,7 +262,6 @@ cases:
       echo "after=$?"
 
   - name: "Programs inherit an ignored SIGINT after the shell first waits for one"
-    skip: true # TODO(signals): flaky; tokio's SIGINT listener replaces the inherited ignore, but a wait for a program sets it up only once its select! polls it (in random order), so the ignore survives when the first program has already exited
     # The shell starts another one ignoring SIGINT; that one waits for one program, and then
     # another sends itself SIGINT.
     stdin: |
@@ -275,10 +338,45 @@ cases:
       ( kill -QUIT $BASHPID; echo ignored-reached )
       echo "ignored=$?"
 
+  - name: "kill 0 reaches the shell and a program in its group"
+    ignore_stderr: true # the shell may report the program's death
+    stdin: |
+      trap 'echo term' TERM
+      sleep 3 &
+      pid=$!
+      kill 0
+      echo "kill=$?"
+      wait "$pid"
+      echo "child=$?"
+
+  - name: "kill of the shell's negative process group reaches its trap once"
+    stdin: |
+      trap 'echo term' TERM
+      trap 'echo usr1' USR1
+      pgid=$(ps -o pgid= -p $$ | tr -d ' ')
+      kill -0 -- -"$pgid"
+      echo "check=$?"
+      kill -USR1 -- -"$pgid"
+      echo "usr1=$?"
+      kill -- -"$pgid"
+      echo "term=$?"
+
+  - name: "kill 0 reaches an in-process background shell"
+    ignore_stderr: true
+    stdin: |
+      mkfifo p p2
+      exec 3<>p
+      trap 'echo outer' USR1
+      { trap 'exit 7' USR1; echo ready >&3; read -t 3 -r x <&4; } 4<>p2 &
+      pid=$!
+      read -r ready <&3
+      kill -USR1 0
+      wait "$pid"
+      echo "child=$?"
+
   # A stage runs on a thread of its own, and the kernel may run the process's handler on
   # another, after `kill` returns.
   - name: "kill 0 in a pipeline stage ends the stage at once"
-    known_failure: true # TODO(signals): kill 0 (the process group) isn't emulated
     ignore_stderr: true # bash may report the death of `cat`, which the signal reaches too, or not
     stdin: |
       trap 'echo T' USR1
@@ -286,6 +384,13 @@ cases:
       f | cat
       echo "stage=${PIPESTATUS[0]}"
       [ -e reached.txt ] && echo "reached"
+
+  - name: "a kill builtin that signals its own group ends its pipeline stage"
+    ignore_stderr: true # the other stage may also receive the signal
+    stdin: |
+      trap 'echo caught' USR1
+      kill -USR1 0 | cat
+      echo "stage=${PIPESTATUS[0]}"
 
   - name: "a program's signal to the shell's group reaches its subshells"
     known_failure: true # Deliberate (docs/explanation/signals.md, "Known differences"): it looks like a signal to the shell's process alone, which reaches no subshell
@@ -375,7 +480,6 @@ cases:
   # SIGCHLD traps
   #
   - name: "CHLD trap runs for each program that ends"
-    known_failure: true # TODO(signals): CHLD isn't raised as a child ends
     stdin: |
       trap 'echo chld' CHLD
       /bin/true
@@ -383,7 +487,6 @@ cases:
       echo done
 
   - name: "CHLD trap runs for each background job that ends"
-    known_failure: true # TODO(signals): CHLD isn't raised as a child ends
     stdin: |
       trap 'echo chld' CHLD
       sleep 0.1 &
@@ -392,7 +495,6 @@ cases:
       echo done
 
   - name: "CHLD trap runs for each background job that ends, with job control"
-    known_failure: true # TODO(signals): CHLD isn't raised as a child ends
     stdin: |
       set -m
       trap 'echo chld' CHLD
@@ -402,7 +504,6 @@ cases:
       echo done
 
   - name: "CHLD trap interrupts wait in POSIX mode"
-    known_failure: true # TODO(signals): CHLD isn't raised as a child ends
     stdin: |
       set -o posix
       trap 'echo chld' CHLD
@@ -411,8 +512,114 @@ cases:
       wait
       echo "wait=$?"
 
+  - name: "CHLD in POSIX wait -n leaves the child's status for wait"
+    stdin: |
+      set -o posix
+      trap 'echo "chld=$?"' CHLD
+      { sleep 0.2; exit 7; } &
+      pid=$!
+      who=old
+      wait -n -p who
+      echo "wait=$? who=${who-unset}"
+      wait "$pid"
+      echo "again=$?"
+
+  - name: "CHLD in wait runs before a later job ends without interrupting wait"
+    stdin: |
+      mkfifo p
+      exec 3<>p
+      trap 'echo chld; echo go >&3' CHLD
+      { read -t 3 -r x <&3; echo "job=$x"; exit 7; } &
+      pid=$!
+      sleep 0.2 &
+      wait "$pid"
+      echo "wait=$?"
+      wait
+
+  - name: "CHLD waits for POSIX read to finish assigning input"
+    stdin: |
+      set -o posix
+      exec 3< <(sleep 0.4; echo done; sleep 0.3)
+      trap 'echo "chld=$? word=$word"' CHLD
+      sleep 0.1 &
+      read -r -t 2 -u 3 word
+      echo "read=$? word=$word"
+      trap - CHLD
+      wait
+
+  - name: "CHLD counts pipeline stages and defers the trap's children to the next batch"
+    stdin: |
+      n=0
+      trap '((++n)); /bin/true' CHLD
+      { /bin/true; /bin/true; } | true | /bin/false
+      echo "count=$n status=$? stages=${PIPESTATUS[*]}"
+      shopt -s lastpipe
+      true | true
+      echo "count=$n"
+
+  - name: "CHLD is delivered to the shell that ran each child"
+    stdin: |
+      trap 'echo outer' CHLD
+      ( trap 'echo inner' CHLD; /bin/true; command /bin/true; echo sub )
+      echo done
+
+  - name: "CHLD interrupts POSIX wait for a coprocess just once"
+    stdin: |
+      set -o posix
+      trap 'echo "chld=$?"' CHLD
+      coproc { sleep 0.2; exit 7; }
+      pid=$COPROC_PID
+      echo "same=$((pid == $!))"
+      wait "$pid"
+      echo "first=$?"
+      wait "$pid"
+      echo "second=$?"
+
+  - name: "POSIX wait sees a later pipeline stage finish first"
+    stdin: |
+      mkfifo p
+      exec 3<>p
+      set -o posix
+      n=0
+      trap '((++n))' CHLD
+      { read -r -t 3 ready <&3; sleep 0.2; } | sleep 0.2 &
+      pid=$!
+      wait "$pid"
+      echo "first=$? count=$n"
+      echo go >&3
+      wait "$pid"
+      echo "second=$? count=$n"
+      wait "$pid"
+      echo "last=$? count=$n"
+
+  - name: "kill 0 leaves both background stages for CHLD and wait"
+    ignore_stderr: true # job termination reporting
+    stdin: |
+      mkfifo p
+      exec 3<>p
+      trap 'echo term' TERM
+      n=0
+      trap '((++n))' CHLD
+      sh -c 'echo ready >&3; exec sleep 3' | sh -c 'echo ready >&3; exec sleep 3' &
+      pid=$!
+      read -r ready <&3
+      read -r ready <&3
+      kill 0
+      wait "$pid"
+      echo "status=$? count=$n"
+
+  - name: "CHLD counts the stages in a background pipeline"
+    stdin: |
+      trap 'echo chld' CHLD
+      sleep 0.1 | sleep 0.2 &
+      wait
+      echo "wait=$?"
+      shopt -s lastpipe
+      true | true &
+      wait
+      echo "wait=$?"
+
   - name: "CHLD trap runs for each subshell and command substitution"
-    known_failure: true # TODO(signals): CHLD isn't raised as a child ends
     stdin: |
       trap 'echo chld' CHLD
       (true)
@@ -442,7 +649,6 @@ cases:
       grep SigIgn /proc/self/status > tr.txt; show "$(<tr.txt)" "trap '' USR1"
 
   - name: "programs of async lists ignore SIGINT and SIGQUIT"
-    known_failure: true # TODO(signals): programs inherit dispositions from the process
     incompatible_platforms: ["macos"]
     stdin: |
       show() {
@@ -462,7 +668,6 @@ cases:
 
   - name: "programs of substitutions ignore stop signals with job control"
     incompatible_platforms: ["macos"]
-    known_failure: true # TODO(signals): programs inherit dispositions from the process
     stdin: |
       set -m
       show() {
@@ -481,7 +686,6 @@ cases:
   # Default actions, interactive
   #
   - name: "SIGINT breaks out of a loop to the prompt"
-    known_failure: true # TODO(signals): SIGINT doesn't interrupt a running loop in an interactive shell
     pty: true
     ignore_stdout: true # pty transcripts differ in echo and escape-sequence details
     ignore_whitespace: true
@@ -512,7 +716,6 @@ cases:
       #send:Ctrl+D
 
   - name: "Ctrl+C ends a read from the terminal"
-    skip: true # TODO(signals): hangs: read isn't interrupted
     pty: true
     ignore_stdout: true
     ignore_whitespace: true
@@ -531,7 +734,6 @@ cases:
 
   # The stage reads a FIFO it holds open for writing too, so that the read blocks for good.
   - name: "Ctrl+C ends a pipeline stage blocked in a builtin"
-    skip: true # TODO(signals): hangs: the stage blocked in a builtin isn't ended by Ctrl+C
     pty: true
     ignore_stdout: true
     ignore_whitespace: true
@@ -570,7 +772,7 @@ cases:
     ignore_whitespace: true
     stdin: |
       #expect-prompt
-      echo "L[$((1 + 1))]"; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.3; done; exit 7
+      for i in 1 2 3 4 5 6 7 8 9 10; do sh -c 'echo "L[$((1 + 1))]"; exec sleep 0.3'; done; exit 7
       #send:Enter
       #expect:L[2]
       #send:Ctrl+C

@@ -806,7 +806,6 @@ cases:
   # coprocess ends only once told to (by a file): bash drops its variables once it has reaped it.
   #
   - name: "Wait for specific coproc PID"
-    known_failure: true # TODO(wait): wait with job specs not implemented
     test_files:
       - path: "test.sh"
         contents: |
@@ -820,7 +819,6 @@ cases:
     args: ["./test.sh"]
 
   - name: "Coproc with failing body - wait captures exit status"
-    known_failure: true # TODO(wait): wait with job specs not implemented
     test_files:
       - path: "test.sh"
         contents: |
@@ -832,7 +830,6 @@ cases:
     args: ["./test.sh"]
 
   - name: "Wait for named coproc PID"
-    known_failure: true # TODO(wait): wait with job specs not implemented
     test_files:
       - path: "test.sh"
         contents: |
@@ -848,7 +845,6 @@ cases:
   # The PID is taken first: bash drops COPROC_PID once it has reaped the coprocess, which the
   # kill may bring about before `wait` expands it.
   - name: "COPROC_PID names the coprocess for kill and wait"
-    skip: true # TODO(signals): hangs: a wait for a job's program never returns
     stdin: |
       coproc cat
       pid=$COPROC_PID

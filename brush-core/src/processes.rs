@@ -211,6 +211,9 @@ pub struct LaunchRequest {
     /// Whether to kill the process if the shell drops the [`ChildProcess`] for it
     /// before it exits.
     pub kill_on_drop: bool,
+    /// Signal masks to ignore and reset in the child, not in the host process.
+    #[allow(dead_code, reason = "only Unix sets child signal dispositions")]
+    pub(crate) signal_dispositions: (u64, u64),
 }
 
 /// The process group a process should run in. Platforms and

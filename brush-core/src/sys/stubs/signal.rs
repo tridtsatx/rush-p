@@ -8,6 +8,10 @@ use crate::{error, sys, traps};
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Signal {}
 
+/// No child signal on platforms without signals.
+#[cfg(not(windows))]
+pub const CHILD_SIGNAL: Option<Signal> = None;
+
 #[cfg_attr(windows, allow(dead_code, reason = "Windows has its own signals"))]
 impl Signal {
     /// Returns an iterator over all possible signals.
@@ -127,6 +131,15 @@ pub(crate) fn forward(
     _target: std::sync::Weak<crate::signals::SignalTarget>,
 ) -> bool {
     match signal {}
+}
+
+pub(crate) const fn terminal_stop_signals() -> u64 {
+    0
+}
+
+/// Signals ignored on process entry: this platform has none.
+pub(crate) const fn inherited_ignored() -> u64 {
+    0
 }
 
 /// The signals listened for once a shell has an `EXIT` trap: there are none here.

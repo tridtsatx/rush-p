@@ -10,14 +10,16 @@
 //! A signal acts as its disposition in the receiving shell says, as in bash:
 //!
 //! * trapped: it is pending until the shell's next check, after the pipeline running ends,
-//!   where its trap runs; `wait` returns early for it, with 128+n;
+//!   where its trap runs; `wait` returns early for it with 128+n, except for `CHLD`
+//!   outside POSIX mode;
 //! * ignored (`trap '' SIG`): nothing;
 //! * neither: its default. Most end the shell with status 128+n: at its next check, or at
 //!   once if it is waiting, and its `EXIT` trap still runs. A few (`CHLD`, `WINCH`, ...)
-//!   do nothing, nor do `INT`, `QUIT` and `TERM` to an interactive shell. The stop signals
+//!   do nothing. Interactive shells ignore `QUIT` and `TERM`; `INT` ends the current
+//!   command list and returns to the prompt. The stop signals
 //!   are refused: an in-process shell cannot be stopped.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::{error, sys};
@@ -81,14 +83,24 @@ struct ProcessSignals {
     forwarded: u64,
     /// Ignored by the process, and by the programs it starts.
     ignored: u64,
+    /// Group sends awaiting delivery to the real shell process.
+    group_sends: Vec<(sys::signal::Signal, tokio::sync::oneshot::Sender<()>)>,
 }
 
 #[derive(Default)]
 struct State {
     /// Trapped signals received and not yet acted on.
     pending: u64,
+    /// Unlike ordinary signals, a CHLD trap runs once per child, in a batch.
+    children: usize,
+    /// An asynchronous pipeline's wrapper is not itself a child of the script.
+    background_pipeline: bool,
+    /// A foreground stage shares the interactive shell's terminal, not its process.
+    foreground_stage: bool,
     trapped: u64,
     ignored: u64,
+    /// Ignores inherited on entry that this shell cannot change.
+    ignored_on_entry: u64,
     /// A signal that ends the shell, not yet acted on.
     fatal: Option<sys::signal::Signal>,
     /// The signal that ended the shell, once acted on.
@@ -108,6 +120,11 @@ pub struct SignalTarget {
     started_pid: Mutex<Option<sys::process::ProcessId>>,
     /// The shell this one is a subshell of: `kill $$` in a subshell reaches it.
     parent: Option<Arc<Self>>,
+    /// Zero for the shell's original group, otherwise the ID of an in-process job group.
+    group: AtomicI32,
+    /// Only on the root: the shells and programs that share this host, not other hosts.
+    members: Mutex<Vec<Weak<Self>>>,
+    programs: Mutex<Vec<(i32, i32)>>,
     state: Mutex<State>,
     /// An interactive shell's: `INT`, `QUIT` and `TERM` don't end it.
     interactive: AtomicBool,
@@ -126,7 +143,10 @@ impl SignalTarget {
             pid,
             start_report: Mutex::new(None),
             started_pid: Mutex::new(None),
+            group: AtomicI32::new(parent.as_ref().map_or(0, |p| p.group_id())),
             parent,
+            members: Mutex::default(),
+            programs: Mutex::default(),
             state: Mutex::new(state),
             interactive: AtomicBool::new(false),
             exit_trapped: AtomicBool::new(false),
@@ -145,12 +165,21 @@ impl SignalTarget {
     /// The target of a subshell of `parent`'s shell, with a pseudo process ID. Signals the
     /// parent ignores stay ignored; its traps are not the subshell's.
     pub(crate) fn for_subshell(parent: &Arc<Self>) -> Arc<Self> {
-        let ignored = lock(&parent.state).ignored;
-        let state = State {
-            ignored,
-            ..State::default()
+        let state = {
+            let parent_state = lock(&parent.state);
+            State {
+                ignored: parent_state.ignored | parent_state.ignored_on_entry,
+                foreground_stage: parent_state.foreground_stage,
+                ignored_on_entry: parent_state.ignored_on_entry,
+                ..State::default()
+            }
         };
-        Self::new(pseudo_pid(), Some(parent.clone()), state)
+        let child = Self::new(pseudo_pid(), Some(parent.clone()), state);
+        let mut members = lock(&parent.root().members);
+        members.retain(|member| member.strong_count() > 0);
+        members.push(Arc::downgrade(&child));
+        drop(members);
+        child
     }
 
     /// The shell's process ID (`$BASHPID`): real for a top-level shell, a pseudo one for a
@@ -179,17 +208,36 @@ impl SignalTarget {
         *lock(&self.started_pid)
     }
 
+    /// Whether `signal` was ignored on process entry and cannot be trapped or reset.
+    ///
+    /// Recorded by [`Self::receive_process_signals`], and kept by subshells.
+    pub fn ignored_on_entry(&self, signal: sys::signal::Signal) -> bool {
+        lock(&self.state).ignored_on_entry & bit(signal) != 0
+    }
+
     /// Records what the shell does with `signal`; the process follows, once the shell takes
-    /// in its signals.
+    /// in its signals. Returns false for an ignore inherited on entry, which cannot change.
     pub(crate) fn set_disposition(
         self: &Arc<Self>,
         signal: sys::signal::Signal,
         disposition: Disposition,
-    ) {
+    ) -> bool {
         let bit = bit(signal);
         let mut state = lock(&self.state);
+        if state.ignored_on_entry & bit != 0 {
+            // Bash's `trap - INT` restores interruption in this shell only. The
+            // inherited ignore still prints and still applies to child programs.
+            if signal as i32 == 2 && disposition == Disposition::Default {
+                state.ignored &= !bit;
+            }
+            return false;
+        }
         state.trapped &= !bit;
         state.ignored &= !bit;
+        if Some(signal) == sys::signal::CHILD_SIGNAL {
+            state.children = 0;
+            state.pending &= !bit;
+        }
         match disposition {
             Disposition::Default => {}
             Disposition::Trapped => state.trapped |= bit,
@@ -197,6 +245,35 @@ impl SignalTarget {
         }
         drop(state);
         self.follow_in_process(signal, disposition);
+        true
+    }
+
+    /// Dispositions for a program run by this shell, independent of host listeners.
+    pub(crate) fn program_dispositions(self: &Arc<Self>) -> (u64, u64) {
+        let ignored = {
+            let state = lock(&self.state);
+            state.ignored | state.ignored_on_entry
+        };
+        let host_ignored = lock(&self.root().process).as_ref().map_or(0, |p| p.ignored);
+        (ignored, host_ignored & !ignored)
+    }
+
+    /// Background commands without job control ignore INT and QUIT. Substitutions
+    /// with job control ignore terminal stops instead.
+    pub(crate) fn prepare_child(&self, background: bool, job_control: bool) {
+        let mut state = lock(&self.state);
+        if background {
+            state.foreground_stage = false;
+        }
+        if background && !job_control {
+            state.ignored |= (1 << 2) | (1 << 3);
+        } else if job_control {
+            state.ignored |= sys::signal::terminal_stop_signals();
+        }
+    }
+
+    pub(crate) fn mark_foreground_stage(&self) {
+        lock(&self.state).foreground_stage = true;
     }
 
     /// Marks the shell as interactive or not: an interactive one outlives `INT`, `QUIT` and
@@ -212,8 +289,49 @@ impl SignalTarget {
     /// default. For the top-level shell of a shell program; a host that embeds the shell
     /// passes on what it chooses through [`Self::send`] instead. Nothing on Windows, which
     /// has no signals.
+    ///
+    /// Ignores inherited on entry cannot be trapped or reset. Interactive shells instead
+    /// restore defaults for those signals, except `INT`, `QUIT` and `TERM`.
     pub fn receive_process_signals(self: &Arc<Self>) {
-        *lock(&self.process) = Some(ProcessSignals::default());
+        let mut process = lock(&self.process);
+        if process.is_some() {
+            return;
+        }
+
+        let mut ignored_on_entry = sys::signal::inherited_ignored();
+        if self.interactive.load(Ordering::Relaxed) {
+            // Interactive startup resets inherited ignores except its own special signals.
+            for number in 1..64 {
+                let bit = 1u64 << number;
+                if ignored_on_entry & bit != 0
+                    && !matches!(number, 2 | 3 | 15)
+                    && let Ok(signal) = sys::signal::Signal::try_from(number)
+                    && sys::signal::set_ignored(signal, false)
+                {
+                    ignored_on_entry &= !bit;
+                }
+            }
+        }
+        {
+            let mut state = lock(&self.state);
+            state.ignored_on_entry = ignored_on_entry;
+            state.ignored |= ignored_on_entry;
+            state.trapped &= !ignored_on_entry;
+        }
+        let mut forwarding = ProcessSignals {
+            ignored: ignored_on_entry,
+            ..ProcessSignals::default()
+        };
+        if self.interactive.load(Ordering::Relaxed)
+            && let Ok(interrupt) = sys::signal::Signal::try_from(2)
+            && ignored_on_entry & bit(interrupt) == 0
+            && sys::signal::forward(interrupt, Arc::downgrade(self))
+        {
+            forwarding.forwarded |= bit(interrupt);
+        }
+        *process = Some(forwarding);
+        drop(process);
+
         if self.exit_trapped.load(Ordering::Relaxed) {
             self.follow_exit_trap();
         }
@@ -287,9 +405,45 @@ impl SignalTarget {
         drop(guard);
     }
 
+    /// Reports one logical child, never a process-wide SIGCHLD. Children of the trap
+    /// itself join the next batch rather than recursively calling the trap.
+    pub(crate) fn child_completed(&self, in_handler: bool) {
+        let Some(signal) = sys::signal::CHILD_SIGNAL else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        let bit = bit(signal);
+        if state.trapped & bit == 0 {
+            return;
+        }
+        state.children += 1;
+        if !in_handler {
+            state.pending |= bit;
+            drop(state);
+            self.news.store(true, Ordering::Release);
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Takes the whole batch before running the first handler.
+    pub(crate) fn take_children(&self) -> usize {
+        let mut state = lock(&self.state);
+        if let Some(signal) = sys::signal::CHILD_SIGNAL {
+            state.pending &= !bit(signal);
+        }
+        let count = std::mem::take(&mut state.children);
+        self.update_news(&state);
+        drop(state);
+        count
+    }
+
     /// Sends `signal` to the shell. A stop signal is refused: there is no stopping a shell
     /// that runs in the same process as others.
     pub fn send(&self, signal: sys::signal::Signal) -> Result<(), error::Error> {
+        // A CHLD without a child status to reap does not run a trap.
+        if Some(signal) == sys::signal::CHILD_SIGNAL {
+            return Ok(());
+        }
         let bit = bit(signal);
         let catchable = !sys::signal::is_uncatchable(signal);
         let mut state = lock(&self.state);
@@ -307,11 +461,10 @@ impl SignalTarget {
                     )
                     .into());
                 }
-                // An interactive shell outlives these, as bash does (INT just cancels the
-                // line being edited); by their numbers, the same on every system.
+                // Interactive INT unwinds the command list, not the shell (see `until_ended`).
                 DefaultAction::Terminate
                     if self.interactive.load(Ordering::Relaxed)
-                        && matches!(signal as i32, 2 | 3 | 15) =>
+                        && matches!(signal as i32, 3 | 15) =>
                 {
                     return Ok(());
                 }
@@ -395,26 +548,28 @@ impl SignalTarget {
 
     /// The signal that would interrupt a wait now: one that ends the shell, or else the
     /// lowest-numbered pending one.
-    fn interruption(&self, include_pending: bool) -> Option<sys::signal::Signal> {
+    fn interruption(&self, mask: u64) -> Option<sys::signal::Signal> {
         let state = lock(&self.state);
         if let Some(fatal) = state.fatal {
             return Some(fatal);
         }
-        if !include_pending || state.pending == 0 {
+        let pending = state.pending & mask;
+        drop(state);
+        if pending == 0 {
             return None;
         }
-        i32::try_from(state.pending.trailing_zeros())
+        i32::try_from(pending.trailing_zeros())
             .ok()
             .and_then(|n| sys::signal::Signal::try_from(n).ok())
     }
 
-    async fn wait_for(&self, include_pending: bool) -> sys::signal::Signal {
+    async fn wait_for(&self, mask: u64) -> sys::signal::Signal {
         loop {
             let notified = self.notify.notified();
             let mut notified = std::pin::pin!(notified);
             // Registered before looking, so a signal sent in between still wakes it.
             notified.as_mut().enable();
-            if let Some(signal) = self.interruption(include_pending) {
+            if let Some(signal) = self.interruption(mask) {
                 return signal;
             }
             notified.await;
@@ -423,13 +578,202 @@ impl SignalTarget {
 
     /// Waits until a signal arrives that ends the shell; leaves it to be taken.
     pub async fn terminated(&self) -> sys::signal::Signal {
-        self.wait_for(false).await
+        self.wait_for(0).await
+    }
+
+    /// A signal already waiting to interrupt a builtin, without consuming it.
+    pub fn pending_interrupt(&self) -> Option<sys::signal::Signal> {
+        self.interruption(u64::MAX)
     }
 
     /// Waits until a signal arrives that the shell acts on (a trapped one, or one that ends
     /// it), as bash's `wait` does; leaves it to be taken.
     pub async fn interrupted(&self) -> sys::signal::Signal {
-        self.wait_for(true).await
+        self.wait_for(u64::MAX).await
+    }
+
+    /// Like [`Self::interrupted`], but a CHLD trap waits until input has been assigned.
+    pub async fn input_interrupted(&self) -> sys::signal::Signal {
+        let pending = self.wait_for(!sys::signal::CHILD_SIGNAL.map_or(0, bit));
+        // Tokio's Ctrl-C listener survives a previous program wait. While input
+        // blocks, it must not swallow an untrapped interrupt.
+        if let Ok(interrupt) = sys::signal::Signal::try_from(2)
+            && lock(&self.process)
+                .as_ref()
+                .is_some_and(|p| (p.forwarded | p.ignored) & bit(interrupt) == 0)
+        {
+            tokio::select! {
+                signal = pending => signal,
+                Ok(()) = sys::signal::await_ctrl_c() => {
+                    let _ = self.send(interrupt);
+                    interrupt
+                }
+            }
+        } else {
+            pending.await
+        }
+    }
+
+    fn root(self: &Arc<Self>) -> &Arc<Self> {
+        let mut root = self;
+        while let Some(parent) = &root.parent {
+            root = parent;
+        }
+        root
+    }
+
+    fn group_id(&self) -> i32 {
+        self.group.load(Ordering::Relaxed)
+    }
+
+    /// Starts or joins the virtual process group of a job under job control.
+    pub(crate) fn join_group(&self, group: i32) {
+        self.group.store(group, Ordering::Relaxed);
+    }
+
+    /// Track programs individually when a kernel broadcast would hit an embedding
+    /// host, or there is no native group (Windows and in-process job groups).
+    pub(crate) fn track_program(
+        self: &Arc<Self>,
+        child: crate::processes::ChildProcess,
+    ) -> crate::processes::ChildProcess {
+        let Some(pid) = child.pid() else {
+            return child;
+        };
+        let root = self.root();
+        let native = sys::terminal::get_process_group_id().is_some();
+        if !native && self.group_id() != 0 && lock(&self.start_report).is_some() {
+            // A lone job is known as its program's PID, including as `-PGID`.
+            self.join_group(pid);
+        }
+        let group = self.group_id();
+        if group == 0 && native && lock(&root.process).is_some() {
+            return child;
+        }
+        lock(&root.programs).push((group, pid));
+        child.keep_until_exit(GroupProgram {
+            shell: self.clone(),
+            pid,
+        })
+    }
+
+    /// Sends to the calling shell's group (`0`) or a named group (`-PGID`).
+    /// With no signal, only checks the group. In an embedded shell, the host
+    /// process and other embedded shells are never part of the broadcast.
+    pub async fn signal_group(
+        self: &Arc<Self>,
+        operand: i32,
+        signal: Option<sys::signal::Signal>,
+        signaler: &impl crate::extensions::ProcessSignaler,
+    ) -> Result<(), error::Error> {
+        let root = self.root();
+        let native = sys::terminal::get_process_group_id();
+        let group = if operand == 0 {
+            self.group_id()
+        } else if operand.checked_neg() == Some(native.unwrap_or(root.pid)) {
+            0
+        } else {
+            operand
+                .checked_neg()
+                .ok_or(error::ErrorKind::NoSuchProcess)?
+        };
+
+        // Take a snapshot before sending: a recipient may immediately leave the group.
+        let members: Vec<_> = lock(&root.members)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|target| target.group_id() == group)
+            .collect();
+        if group != 0 && members.is_empty() {
+            return match signal {
+                Some(signal) => {
+                    signaler.signal_process(operand, crate::traps::TrapSignal::Signal(signal))
+                }
+                None => signaler.check_process(operand),
+            };
+        }
+        let Some(signal) = signal else {
+            return Ok(());
+        };
+
+        if group == 0 && native.is_some() && lock(&root.process).is_some() {
+            root.broadcast_native(signal).await?;
+        } else {
+            let programs: Vec<_> = lock(&root.programs)
+                .iter()
+                .filter_map(|&(pgid, pid)| (pgid == group).then_some(pid))
+                .collect();
+            for pid in programs {
+                // A group send succeeds if any member receives it, even if a program
+                // has just exited or the host cannot send it that particular signal.
+                let _ = signaler.signal_process(pid, crate::traps::TrapSignal::Signal(signal));
+            }
+            if group == 0 {
+                root.send(signal)?;
+            }
+        }
+        for member in members {
+            // A program or pipeline replaces its job's shell. Its waiter must
+            // survive to report what each stage actually did with the signal.
+            if member.started_pid().is_none() && member.background_pipeline_owner().is_none() {
+                member.send(signal)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The kernel includes us in a real group send. Wait for our own listener
+    /// before returning from `kill`, rather than emulating a second delivery.
+    async fn broadcast_native(
+        self: &Arc<Self>,
+        signal: sys::signal::Signal,
+    ) -> Result<(), error::Error> {
+        let receipt = {
+            let mut guard = lock(&self.process);
+            let Some(process) = guard.as_mut() else {
+                return Ok(());
+            };
+            if self.interactive.load(Ordering::Relaxed)
+                && matches!(signal as i32, 2 | 3 | 15)
+                && (process.forwarded | process.ignored) & bit(signal) == 0
+                && sys::signal::forward(signal, Arc::downgrade(self))
+            {
+                process.forwarded |= bit(signal);
+            }
+            sys::signal::kill_process(0, crate::traps::TrapSignal::Signal(signal))?;
+            let receipt = (process.forwarded & bit(signal) != 0).then(|| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                process.group_sends.push((signal, tx));
+                rx
+            });
+            drop(guard);
+            receipt
+        };
+        if let Some(receipt) = receipt {
+            let _ = receipt.await;
+        } else {
+            self.send(signal)?;
+        }
+        Ok(())
+    }
+
+    /// Acknowledge all waiting sends of this signal: the kernel may coalesce them.
+    #[allow(dead_code, reason = "only Unix forwards process signals")]
+    pub(crate) fn receive(&self, signal: sys::signal::Signal) {
+        let mut process = lock(&self.process);
+        if signal as i32 == 2 && self.interactive.load(Ordering::Relaxed) {
+            for stage in lock(&self.members).iter().filter_map(Weak::upgrade) {
+                if lock(&stage.state).foreground_stage {
+                    let _ = stage.send(signal);
+                }
+            }
+        }
+        let _ = self.send(signal);
+        if let Some(process) = process.as_mut() {
+            for (_, tx) in process.group_sends.extract_if(.., |(s, _)| *s == signal) {
+                let _ = tx.send(());
+            }
+        }
     }
 
     /// This shell's target or that of a shell it is a subshell of, by process ID.
@@ -444,8 +788,18 @@ impl SignalTarget {
         None
     }
 
+    /// The script owns each stage of `a | b &`, not the task waiting for them.
+    pub(crate) fn background_pipeline_owner(&self) -> Option<&Self> {
+        if lock(&self.state).background_pipeline {
+            self.parent.as_deref()
+        } else {
+            None
+        }
+    }
+
     /// Registers a background job's shell, for [`Self::job_shell`].
-    pub(crate) fn register_job_shell(self: &Arc<Self>) {
+    pub(crate) fn register_job_shell(self: &Arc<Self>, pipeline: bool) {
+        lock(&self.state).background_pipeline = pipeline;
         let mut shells = lock(&JOB_SHELLS);
         shells.retain(|shell| shell.strong_count() > 0);
         shells.push(Arc::downgrade(self));
@@ -458,6 +812,18 @@ impl SignalTarget {
             .iter()
             .filter_map(Weak::upgrade)
             .find(|shell| shell.pid == pid)
+    }
+}
+
+/// Registration lasts only until the process exits or its wait is cancelled.
+struct GroupProgram {
+    shell: Arc<SignalTarget>,
+    pid: i32,
+}
+
+impl Drop for GroupProgram {
+    fn drop(&mut self) {
+        lock(&self.shell.root().programs).retain(|&(_, pid)| pid != self.pid);
     }
 }
 
@@ -474,14 +840,23 @@ pub async fn until_ended(
     target: &SignalTarget,
     body: impl Future<Output = Result<crate::ExecutionResult, error::Error>>,
 ) -> Result<crate::ExecutionResult, error::Error> {
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         result = body => result,
         signal = target.terminated() => {
             let _ = target.take_fatal();
             Ok(killed_by(signal))
         }
+    };
+    if target.interactive.load(Ordering::Relaxed) {
+        let mut state = lock(&target.state);
+        if state.ended_by.is_some_and(|signal| signal as i32 == 2) {
+            state.ended_by = None;
+            drop(state);
+            return Ok(crate::ExecutionExitCode::Interrupted.into());
+        }
     }
+    result
 }
 
 /// The result of a shell that a signal ended: status 128+n, leaving the shell.

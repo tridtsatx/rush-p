@@ -1,5 +1,37 @@
 name: "Builtins: mapfile"
 cases:
+  - name: "mapfile trap sees completed lines and supplies the next line"
+    incompatible_platforms: ["windows", "wasi"]
+    stdin: |
+      mkfifo input
+      exec 3<>input
+      printf 'first\n' >&3
+      a=(old)
+      trap 'echo "trap a=[${a[*]}]"; printf "from-trap\n" >&3' USR1
+      sh -c 'sleep 0.1; kill -USR1 $PPID; sleep 0.3; printf "fallback\n" >&3' &
+      mapfile -t -n 2 -u 3 a
+      echo "mapfile=$? a=[${a[*]}]"
+      wait
+
+  - name: "POSIX readarray resumes after an INT trap with its partial line intact"
+    incompatible_platforms: ["windows", "wasi"]
+    stdin: |
+      set -o posix
+      mkfifo input
+      exec 3<>input
+      printf 'first\npartial' >&3
+      a=(old keep tail)
+      trap 'echo "trap a=[${a[*]}]"; printf "rest\n" >&3' INT
+      sh -c 'sleep 0.1; kill -INT $PPID; sleep 0.3; printf "fallback\n" >&3' &
+      readarray -t -O 1 -n 2 -u 3 a
+      echo "readarray=$? a=[${a[*]}]"
+      wait
+
+  - name: "mapfile treats redirected control bytes as input"
+    stdin: |
+      mapfile -t a <<< $'a\x03b\x04c'
+      declare -p a
+
   #
   # Basic functionality
   #
@@ -218,7 +250,6 @@ cases:
   # Sent by another program, so that it reaches the shell through the kernel; nothing is ever
   # written to the FIFO, so the read ends only if the signal ends it.
   - name: "A signal that ends the shell ends a mapfile waiting for input"
-    known_failure: true # TODO(signals): a signal doesn't interrupt a blocked read
     timeout_in_seconds: 5
     stdin: |
       mkfifo p; exec 3<>p

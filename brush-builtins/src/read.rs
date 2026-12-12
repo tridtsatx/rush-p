@@ -126,28 +126,57 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ReadCommand {
         // needed for variable assignment.
         let ifs = context.shell.ifs().into_owned();
 
-        // Perform the read operation (potentially with timeout).
-        let read_result = self
-            .read_line(input_stream, context.stderr(), timeout)
-            .await?;
+        // Keep the same read future alive across traps, including its partial UTF-8,
+        // backslash state and original timeout.
+        let signals = context.shell.signals().clone();
+        let mut read = std::pin::pin!(self.read_line(input_stream, context.stderr(), timeout));
+        let read_result = loop {
+            tokio::select! {
+                biased;
+                signal = signals.input_interrupted() => {
+                    let interrupts = context.shell.options().posix_mode;
+                    let status = u8::try_from(128 + signal as i32).unwrap_or(u8::MAX);
+                    if interrupts {
+                        context.shell.set_last_exit_status(status);
+                    }
+                    if let Some(result) =
+                        Box::pin(context.shell.act_on_signals(&context.params)).await?
+                    {
+                        return Ok(result);
+                    }
+                    if interrupts {
+                        return Ok(brush_core::ExecutionResult::new(status));
+                    }
+                }
+                result = &mut read => break result?,
+            }
+        };
+
+        if matches!(read_result, ReadResult::Interrupted) {
+            if let Ok(signal) = brush_core::sys::signal::Signal::try_from(2) {
+                signals.send(signal)?;
+            }
+            if let Some(result) = Box::pin(context.shell.act_on_signals(&context.params)).await? {
+                return Ok(result);
+            }
+            return Ok(brush_core::ExecutionResult::new(130));
+        }
 
         // Determine whether to skip IFS splitting (for -N option).
         let skip_ifs_splitting = self.return_after_n_chars_no_delimiter.is_some();
 
         // Extract the input line and determine exit code based on result.
-        let (input_line, result) = match &read_result {
-            ReadResult::Line(line) => (Some(line.clone()), brush_core::ExecutionResult::success()),
-            ReadResult::Eof(Some(line)) => (
-                Some(line.clone()),
-                brush_core::ExecutionResult::general_error(),
-            ),
+        let (input_line, result) = match read_result {
+            ReadResult::Line(line) => (Some(line), brush_core::ExecutionResult::success()),
+            ReadResult::Eof(Some(line)) => {
+                (Some(line), brush_core::ExecutionResult::general_error())
+            }
             ReadResult::Eof(None) | ReadResult::Interrupted | ReadResult::InputNotReady => {
                 (None, brush_core::ExecutionResult::general_error())
             }
-            ReadResult::TimedOut(partial) => (
-                partial.clone(),
-                brush_core::ExecutionResult::new(TIMEOUT_EXIT_CODE),
-            ),
+            ReadResult::TimedOut(partial) => {
+                (partial, brush_core::ExecutionResult::new(TIMEOUT_EXIT_CODE))
+            }
             ReadResult::InputReady => (None, brush_core::ExecutionResult::success()),
         };
 
@@ -422,15 +451,13 @@ impl Read for PolledInput {
         if !self.unread.is_empty() {
             return self.unread.read(buf);
         }
-        if let Some(deadline) = self.deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero()
-                || !brush_core::sys::poll::poll_for_input(&self.input, remaining)?
-            {
-                return Err(std::io::ErrorKind::TimedOut.into());
-            }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(std::io::ErrorKind::TimedOut.into());
         }
-        self.input.read(buf)
+        brush_core::sys::poll::read_ready(&mut self.input, buf)
     }
 }
 
@@ -492,9 +519,10 @@ async fn read_line_with_reader(
                 return Ok(ReadResult::Interrupted);
             }
 
-            // Let whatever feeds the input (on wasm, another task writing to the
-            // pipe) run, then try again.
-            InputEvent::WouldBlock => tokio::task::yield_now().await,
+            InputEvent::WouldBlock => {
+                let input = reader.input.get_ref();
+                brush_core::sys::poll::wait_for_input(&input.input, input.deadline).await?;
+            }
 
             InputEvent::CtrlD => {
                 // At line start = EOF, mid-input = flush current input.
@@ -797,6 +825,26 @@ mod tests {
         drop(tx);
         let reader = InputReader::new(rx.into(), Some(Duration::ZERO), None);
         assert!(reader.check_input_available());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_read_does_not_block_the_task_that_supplies_its_input() {
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let writer = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            tx.write_all(b"from-task\n").unwrap();
+        });
+        let mut reader = InputReader::new(rx.into(), None, None);
+        let config = LineReaderConfig {
+            delimiter: Some(DEFAULT_DELIMITER),
+            char_limit: None,
+            process_escapes: false,
+        };
+
+        let result = read_line_with_reader(&mut reader, &config).await.unwrap();
+        writer.await.unwrap();
+        assert!(matches!(result, ReadResult::Line(line) if line == "from-task"));
     }
 
     // ==================== Input that isn't ready yet ====================

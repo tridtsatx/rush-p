@@ -39,7 +39,6 @@ cases:
       kill -s HUP -- $$
 
   - name: "kill -SIG -- pid"
-    known_failure: true # TODO(kill): `--` after -SIG is taken for a pid
     stdin: |
       kill -9 -- $$
 
@@ -155,7 +154,6 @@ cases:
       rm pidfile
 
   - name: "kill takes -- before a process group, and -s 0"
-    known_failure: true # TODO(signals): kill's default signal and option parsing
     ignore_stderr: true
     stdin: |
       kill -0 -- $$; echo "a=$?"
@@ -165,6 +163,18 @@ cases:
       dead=$(sh -c 'echo $$')
       kill -- -$dead; echo "d=$?"
       kill -s TERM -- -$dead; echo "e=$?"
+
+  - name: "kill -- -PGID signals a separate job group, not the shell"
+    incompatible_platforms: ["windows", "wasi"]
+    ignore_stderr: true # job termination reporting
+    stdin: |
+      set -m
+      trap 'echo shell' TERM
+      sleep 3 &
+      pid=$!
+      kill -0 -- -"$pid"; echo "check=$?"
+      kill -- -"$pid"; echo "kill=$?"
+      wait "$pid"; echo "wait=$?"
 
   - name: "kill takes -N after a signal as a process group"
     ignore_stderr: true
