@@ -138,9 +138,12 @@ fn main() -> Result<()> {
     let unparsed_args: Vec<_> = std::env::args().collect();
     let options = TestOptions::parse_from(unparsed_args);
 
-    let success = tokio::runtime::Builder::new_multi_thread()
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // Allow TOKIO_WORKER_THREADS to limit concurrent MSYS forks on Windows.
+    #[cfg(unix)]
+    runtime.worker_threads(32);
+    let success = runtime
         .enable_all()
-        .worker_threads(32)
         .build()?
         .block_on(run_compat_tests(options))?;
 

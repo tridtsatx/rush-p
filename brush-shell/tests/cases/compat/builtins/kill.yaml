@@ -93,6 +93,7 @@ cases:
       rm -f status.txt
 
   - name: "kill continues a job sent SIGTERM that stopped again in the background"
+    incompatible_platforms: ["windows"] # the external shell needs SIGCONT and SIGTERM
     ignore_stderr: true
     stdin: |
       set -m
@@ -105,6 +106,7 @@ cases:
       rm -f pid.txt status.txt
 
   - name: "A stopped job that survives SIGTERM runs on"
+    incompatible_platforms: ["windows"] # the external shell needs SIGCONT and SIGTERM
     ignore_stderr: true
     stdin: |
       set -m
@@ -145,6 +147,7 @@ cases:
       echo "missing signal: $?"
 
   - name: "kill sends SIGTERM by default"
+    incompatible_platforms: ["windows"] # the external shell waits for SIGTERM
     stdin: |
       sh -c 'trap "echo got TERM; exit 0" TERM; echo $$ > pidfile; while :; do sleep 0.05; done' &
       while [ ! -s pidfile ]; do sleep 0.05; done

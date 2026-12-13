@@ -840,6 +840,7 @@ cases:
       echo "Count: $#"
 
   - name: "Literal word text still globs under a non-default IFS"
+    incompatible_platforms: ["windows"] # a:1 is a drive-relative path
     test_files:
       - path: "a:1"
       - path: "a:2"

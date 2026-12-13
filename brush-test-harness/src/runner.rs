@@ -136,6 +136,10 @@ impl TestRunner {
     }
 
     fn should_skip_test(&self, test_case_set: &TestCaseSet, test_case: &TestCase) -> Result<bool> {
+        if test_case.pty && !cfg!(pty) {
+            return Ok(true);
+        }
+
         // Check incompatible configs (set-level and per-case).
         if let Some(oracle) = &self.config.oracle {
             if test_case_set.incompatible_configs.contains(&oracle.name)
@@ -708,5 +712,23 @@ fn check_snapshot(
 ) -> SnapshotResult {
     SnapshotResult::Differs {
         message: String::from("Snapshot testing requires the 'insta' feature to be enabled"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser as _;
+
+    #[test]
+    fn pty_cases_require_a_backend_but_stdin_cases_do_not() -> Result<()> {
+        let set: TestCaseSet = yaml_serde::from_str("cases: [{pty: true}, {stdin: echo}]")?;
+        let runner = TestRunner::new(
+            RunnerConfig::new("brush".into(), ".".into()),
+            TestOptions::try_parse_from(["test"])?,
+        );
+        assert_eq!(runner.should_skip_test(&set, &set.cases[0])?, !cfg!(pty));
+        assert!(!runner.should_skip_test(&set, &set.cases[1])?);
+        Ok(())
     }
 }
