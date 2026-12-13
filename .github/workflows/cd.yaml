@@ -163,13 +163,13 @@ jobs:
 
       - name: "Setup cross-compiling toolchain"
         if: endsWith(matrix.build.target, '-linux-gnu')
-        uses: taiki-e/setup-cross-toolchain-action@12b7ad4acfa95a1476779d6c06699b96ec1691f8 # v1.42.0
+        uses: taiki-e/setup-cross-toolchain-action@926f9eb3af2b3f41b71e29cebb5615c3114be767 # v1.44.0
         with:
           target: ${{ matrix.build.target }}
 
       - name: "Install musl cross tools"
         if: contains(matrix.build.target, '-musl')
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cross
 
@@ -178,7 +178,7 @@ jobs:
 
       - name: "Install cargo-about"
         if: ${{ !matrix.build.cargo_about_from_source }}
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-about
 
