@@ -210,6 +210,7 @@ cases:
   # bash runs `cmd &` in the job's own process: a signal to its `$!` or `%job` reaches the
   # program alone, and `wait` reports what the program did with it.
   - name: "a job's program that handles the signal sent to its $! is waited for"
+    incompatible_platforms: ["windows"] # the external shell waits for SIGTERM
     timeout_in_seconds: 5
     stdin: |
       sh -c 'trap "exit 0" TERM; echo ready > ready; while :; do sleep 0.05; done' &
@@ -220,6 +221,7 @@ cases:
       rm ready
 
   - name: "a job's program that handles the signal sent to its job spec is waited for"
+    incompatible_platforms: ["windows"] # the external shell waits for SIGTERM
     timeout_in_seconds: 5
     stdin: |
       sh -c 'trap "exit 0" TERM; echo ready > ready; while :; do sleep 0.05; done' &
@@ -231,6 +233,7 @@ cases:
 
   # The program notes each signal in a file; it's told to finish once it has noted one.
   - name: "a job's program gets a signal sent to its $! once, and the job goes on"
+    incompatible_platforms: ["windows"] # the external shell needs SIGUSR1
     stdin: |
       sh -c 'trap "echo got >> got.txt" USR1; echo ready > ready; until [ -e go ]; do sleep 0.05; done' &
       while [ ! -s ready ]; do sleep 0.05; done

@@ -106,6 +106,7 @@ cases:
     stdin: "echo dir/*/file?.txt"
 
   - name: "Expansion with escaped characters"
+    incompatible_platforms: ["windows"] # literal * in a filename
     test_files:
       - path: "file*.txt"
     stdin: "echo file\\*.txt"

@@ -14,6 +14,7 @@ cases:
       echo "fg: $?"
 
   - name: "fg resumes every process of a stopped job"
+    incompatible_platforms: ["windows"] # SIGSTOP to an external process group
     ignore_stderr: true
     stdin: |
       set -m
